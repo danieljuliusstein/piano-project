@@ -8,7 +8,9 @@ import {
   Upload,
 } from 'lucide-react'
 import { analyzeTiming } from '@/lib/timing'
-import type { EvaluationResult } from '@/lib/evaluation-record'
+import { evaluateRecording } from '@/lib/evaluation-client'
+import type { EvaluationResult, SongId } from '@/lib/evaluation-record'
+import { defaultScoreCatalog, localScoreCatalog, scoreCatalogFromBackend, type BackendScore, type Score } from '@/lib/score-catalog'
 import { TempoChart } from '@/components/tempo-chart'
 import { RhythmChart } from '@/components/rhythm-chart'
 import { UploadScreen } from '@/components/cadence/upload-screen'
@@ -16,37 +18,44 @@ import { ProgressScreen } from '@/components/progress-screen'
 import { NotesView } from '@/components/notes/notes-view'
 
 type Screen = 'new' | 'upload' | 'feedback' | 'progress' | 'how'
-type Song = 'elise' | 'joy'
-type EvaluatedTake = { result: EvaluationResult; file: File; song: Song }
-
-const songs = {
-  elise: {
-    title: 'Für Elise',
-    artist: 'Ludwig van Beethoven',
-    level: 'Intermediate',
-    detail: 'Opening section · 16 bars · 72 BPM',
-  },
-  joy: {
-    title: 'Ode to Joy',
-    artist: 'Ludwig van Beethoven',
-    level: 'Beginner',
-    detail: 'Main theme · 16 bars · 90 BPM',
-  },
-}
+type EvaluatedTake = { result: EvaluationResult; file: File; score: Score }
 
 export default function Page() {
   const [screen, setScreen] = useState<Screen>('new')
-  const [song, setSong] = useState<Song>('elise')
+  const [song, setSong] = useState<SongId>('elise')
+  const [backendScores, setBackendScores] = useState(defaultScoreCatalog)
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const [take, setTake] = useState<EvaluatedTake | null>(null)
   const [evaluationError, setEvaluationError] = useState<string | null>(null)
   const [evaluating, setEvaluating] = useState(false)
 
-  const selectedSong = songs[song]
+  const songs: Record<SongId, Score> = { ...localScoreCatalog, ...backendScores }
+  const selectedSong = Object.hasOwn(songs, song) ? song : 'elise'
 
   useEffect(() => {
     window.scrollTo(0, 0)
   }, [screen])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch('/api/scores', { cache: 'no-store', signal: controller.signal })
+      .then(async (response) => {
+        const payload = await response.json() as { scores?: BackendScore[]; error?: string }
+        if (!response.ok || !Array.isArray(payload.scores)) {
+          throw new Error(payload.error ?? 'Unable to load supported scores.')
+        }
+        return scoreCatalogFromBackend(payload.scores)
+      })
+      .then((catalog) => {
+        if (Object.keys(catalog).length === 0) return
+        setBackendScores(catalog)
+      })
+      .catch((error: unknown) => {
+        if (error instanceof Error && error.name === 'AbortError') return
+        console.error('Unable to load backend score catalog:', error)
+      })
+    return () => controller.abort()
+  }, [])
 
   const evaluate = async () => {
     if (!audioFile) {
@@ -56,15 +65,8 @@ export default function Page() {
     setEvaluating(true)
     setEvaluationError(null)
     try {
-      const body = new FormData()
-      body.append('file', audioFile)
-      body.append('model', song === 'elise' ? 'fur_elise_with_harmony' : 'ode_to_joy_with_harmony')
-      const response = await fetch('/api/evaluate', { method: 'POST', body })
-      const payload = await response.json() as EvaluationResult | { error?: string }
-      if (!response.ok || !('pitch' in payload)) {
-        throw new Error('error' in payload && payload.error ? payload.error : 'Evaluation failed.')
-      }
-      setTake({ result: payload, file: audioFile, song })
+      const result = await evaluateRecording(audioFile, selectedSong)
+      setTake({ result, file: audioFile, score: songs[selectedSong] })
       setScreen('feedback')
     } catch (error) {
       setEvaluationError(error instanceof Error ? error.message : 'Evaluation failed.')
@@ -98,13 +100,13 @@ export default function Page() {
           <section className="form-section">
             <h2>1. Choose your song</h2>
             <div className="song-grid">
-              {(Object.keys(songs) as Song[]).map((id) => (
-                <button key={id} className={`song-card ${song === id ? 'selected' : ''}`} onClick={() => setSong(id)}>
+              {Object.entries(songs).map(([id, score]) => (
+                <button key={id} className={`song-card ${selectedSong === id ? 'selected' : ''}`} onClick={() => setSong(id)}>
                   <span className="song-icon"><Music2 size={22} /></span>
-                  <span className="song-info"><strong>{songs[id].title}</strong><small>{songs[id].artist}</small></span>
-                  <span className="radio">{song === id && <span />}</span>
-                  <span className={`tag ${id === 'elise' ? 'orange' : ''}`}>{songs[id].level}</span>
-                  <small className="song-detail">{songs[id].detail}</small>
+                  <span className="song-info"><strong>{score.title}</strong><small>{score.artist}</small></span>
+                  <span className="radio">{selectedSong === id && <span />}</span>
+                  <span className={`tag ${score.level.toLowerCase() === 'intermediate' ? 'orange' : ''}`}>{score.level}</span>
+                  <small className="song-detail">{score.detail}</small>
                 </button>
               ))}
             </div>
@@ -126,7 +128,7 @@ export default function Page() {
 
       {screen === 'upload' && (
         <UploadScreen
-          song={selectedSong}
+          song={songs[selectedSong]}
           file={audioFile}
           onFileChange={setAudioFile}
           onBack={() => setScreen('new')}
@@ -136,8 +138,8 @@ export default function Page() {
         />
       )}
       {screen === 'feedback' && take && <FeedbackScreen evaluation={take.result} file={take.file}
-        song={songs[take.song]} onNew={() => setScreen('new')} />}
-      {screen === 'progress' && <ProgressScreen song={song} songs={songs} onSongChange={setSong} onBack={() => setScreen('new')} />}
+        song={take.score} onNew={() => setScreen('new')} />}
+      {screen === 'progress' && <ProgressScreen song={selectedSong} songs={songs} onSongChange={setSong} onBack={() => setScreen('new')} />}
       {screen === 'how' && <HowItWorksScreen onStart={() => setScreen('new')} />}
 
       <footer><span>Saved on this device.</span><span>Your practice, at your pace.</span></footer>
@@ -159,7 +161,7 @@ const howItWorks = [
   {
     number: '01',
     title: 'Choose a piece',
-    body: 'Pick Für Elise or Ode to Joy and load its reference score.',
+    body: 'Pick a piece or scale and load its reference score.',
   },
   {
     number: '02',
@@ -191,7 +193,7 @@ function HowItWorksScreen({ onStart }: { onStart: () => void }) {
   </main>
 }
 
-function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation: EvaluationResult; file: File; song: typeof songs.elise; onNew: () => void }) {
+function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation: EvaluationResult; file: File; song: Score; onNew: () => void }) {
   const [tab, setTab] = useState<'accuracy' | 'tempo' | 'rhythm' | 'notes'>('accuracy')
   const [playing, setPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
@@ -248,7 +250,7 @@ function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation:
       {[
         [`${result.pitch.score}%`, 'Note accuracy', `${result.pitch.correct} of ${result.pitch.expected} reference notes matched`],
         [`${result.pitch.missing + result.pitch.wrong + result.pitch.insertions}`, 'Note errors', `${result.pitch.wrong} wrong · ${result.pitch.missing} missing · ${result.pitch.insertions} extra`],
-        [timing.averageBpm === null ? '–' : String(Math.round(timing.averageBpm)), 'Average tempo', 'BPM · whole recording'],
+        [timing.averageBpm === null ? '–' : String(Math.round(timing.averageBpm)), 'Average tempo', `${song.beatSymbol} per minute · target ${Math.round(result.reference_bpm)}`],
         [timing.rhythmScore === null ? '–' : `${Math.round(timing.rhythmScore * 100)}%`, 'Rhythm accuracy', 'Notes on time'],
       ].map(([value, title, detail]) => <div className="metric" key={title}><strong>{value}</strong><span><b>{title}</b><small>{detail}</small></span></div>)}
     </div>
@@ -259,7 +261,7 @@ function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation:
         <div className="segmented">{tabs.map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>{label}</button>)}</div>
       </div>
       <div className="feedback-view">
-        {tab === 'tempo' && <TempoChart timing={timing} />}
+        {tab === 'tempo' && <TempoChart timing={timing} events={result.events} targetBpm={result.reference_bpm} song={song} />}
         {tab === 'rhythm' && <RhythmChart events={result.events} timing={timing} />}
         {tab === 'accuracy' && <AccuracySummary pitch={result.pitch} />}
         {tab === 'notes' && <NotesView score={result.score} audioRef={audioRef} hasRecording
