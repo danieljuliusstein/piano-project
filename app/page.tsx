@@ -1,40 +1,23 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   Info,
   Music2,
   Upload,
 } from 'lucide-react'
-import { analyzeTiming, type AlgorithmEvent, type AnalysisResult } from '@/lib/timing'
-import sampleJson from '@/lib/fixtures/fur-elise-both-hands.sample.json'
+import { analyzeTiming } from '@/lib/timing'
+import type { EvaluationResult } from '@/lib/evaluation-record'
 import { TempoChart } from '@/components/tempo-chart'
 import { RhythmChart } from '@/components/rhythm-chart'
 import { UploadScreen } from '@/components/cadence/upload-screen'
 import { ProgressScreen } from '@/components/progress-screen'
-import { midiNoteName } from '@/lib/performance'
-import { playPianoNote } from '@/lib/piano-audio'
-
-const sample = sampleJson as AnalysisResult
-type Evaluation = AnalysisResult & {
-  reference_bpm: number
-  savedAt?: string
-  pitch: {
-    score: number
-    precision: number
-    recall: number
-    f1: number
-    correct: number
-    expected: number
-    missing: number
-    wrong: number
-    insertions: number
-  }
-}
+import { NotesView } from '@/components/notes/notes-view'
 
 type Screen = 'new' | 'upload' | 'feedback' | 'progress' | 'how'
 type Song = 'elise' | 'joy'
+type EvaluatedTake = { result: EvaluationResult; file: File; song: Song }
 
 const songs = {
   elise: {
@@ -55,12 +38,11 @@ export default function Page() {
   const [screen, setScreen] = useState<Screen>('new')
   const [song, setSong] = useState<Song>('elise')
   const [audioFile, setAudioFile] = useState<File | null>(null)
-  const [evaluation, setEvaluation] = useState<Evaluation | null>(null)
+  const [take, setTake] = useState<EvaluatedTake | null>(null)
   const [evaluationError, setEvaluationError] = useState<string | null>(null)
   const [evaluating, setEvaluating] = useState(false)
 
   const selectedSong = songs[song]
-  const fileName = audioFile?.name ?? 'für-elise-practice.wav'
 
   useEffect(() => {
     window.scrollTo(0, 0)
@@ -78,11 +60,11 @@ export default function Page() {
       body.append('file', audioFile)
       body.append('model', song === 'elise' ? 'fur_elise_with_harmony' : 'ode_to_joy_with_harmony')
       const response = await fetch('/api/evaluate', { method: 'POST', body })
-      const payload = await response.json() as Evaluation | { error?: string }
+      const payload = await response.json() as EvaluationResult | { error?: string }
       if (!response.ok || !('pitch' in payload)) {
         throw new Error('error' in payload && payload.error ? payload.error : 'Evaluation failed.')
       }
-      setEvaluation(payload)
+      setTake({ result: payload, file: audioFile, song })
       setScreen('feedback')
     } catch (error) {
       setEvaluationError(error instanceof Error ? error.message : 'Evaluation failed.')
@@ -153,7 +135,8 @@ export default function Page() {
           error={evaluationError}
         />
       )}
-      {screen === 'feedback' && <FeedbackScreen evaluation={evaluation} file={audioFile} fileName={fileName} song={selectedSong} onNew={() => setScreen('new')} />}
+      {screen === 'feedback' && take && <FeedbackScreen evaluation={take.result} file={take.file}
+        song={songs[take.song]} onNew={() => setScreen('new')} />}
       {screen === 'progress' && <ProgressScreen song={song} songs={songs} onSongChange={setSong} onBack={() => setScreen('new')} />}
       {screen === 'how' && <HowItWorksScreen onStart={() => setScreen('new')} />}
 
@@ -208,20 +191,17 @@ function HowItWorksScreen({ onStart }: { onStart: () => void }) {
   </main>
 }
 
-function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluation: Evaluation | null; file: File | null; fileName: string; song: typeof songs.elise; onNew: () => void }) {
+function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation: EvaluationResult; file: File; song: typeof songs.elise; onNew: () => void }) {
   const [tab, setTab] = useState<'accuracy' | 'tempo' | 'rhythm' | 'notes'>('accuracy')
   const [playing, setPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const audioRef = useRef<HTMLAudioElement>(null)
-  const result = evaluation ?? {
-    ...sample,
-    reference_bpm: 72,
-    pitch: { score: 89, precision: 0.89, recall: 0.89, f1: 0.89, correct: 57, expected: 64, missing: 3, wrong: 4, insertions: 1 },
-  }
-  const timing = analyzeTiming(result.events)
+  const fileName = file.name
+  const canSeekRecording = duration > 0 && Number.isFinite(duration)
+  const timing = useMemo(() => analyzeTiming(result.events), [result.events])
   useEffect(() => {
-    if (!file || !audioRef.current) return
+    if (!audioRef.current) return
     const audio = audioRef.current
     const url = URL.createObjectURL(file)
     audio.src = url
@@ -233,6 +213,13 @@ function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluatio
       URL.revokeObjectURL(url)
     }
   }, [file])
+
+  const seekRecording = useCallback((seconds: number) => {
+    const audio = audioRef.current
+    if (!audio || !Number.isFinite(audio.duration) || !Number.isFinite(seconds)) return
+    audio.currentTime = Math.max(0, Math.min(seconds, audio.duration))
+    setCurrentTime(audio.currentTime)
+  }, [])
 
   const toggleRecording = async () => {
     const audio = audioRef.current
@@ -248,7 +235,7 @@ function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluatio
     }
   }
   const tabs = [['accuracy', 'Accuracy'], ['tempo', 'Tempo'], ['rhythm', 'Rhythm'], ['notes', 'Notes']] as const
-  return <main className="page-content feedback-page">
+  return <main className={tab === 'notes' ? 'page-content feedback-page feedback-page--notes' : 'page-content feedback-page'}>
     <div className="feedback-heading">
       <div>
         <Eyebrow>EVALUATION COMPLETE</Eyebrow>
@@ -266,27 +253,38 @@ function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluatio
       ].map(([value, title, detail]) => <div className="metric" key={title}><strong>{value}</strong><span><b>{title}</b><small>{detail}</small></span></div>)}
     </div>
 
-    <section className="feedback-card">
+    <section className={tab === 'notes' ? 'feedback-card feedback-card--notes' : 'feedback-card'}>
       <div className="card-title">
-        <div><h2>Review your performance</h2><p>{tab === 'rhythm' ? 'Expected timing versus what you played.' : tab === 'tempo' ? 'Your tempo across the whole take.' : tab === 'notes' ? 'The reference score and the notes you played.' : 'Where the notes matched the score.'}</p></div>
+        <div><h2>Review your performance</h2><p>{tab === 'rhythm' ? 'Expected timing versus what you played.' : tab === 'tempo' ? 'Your tempo across the whole take.' : tab === 'notes' ? 'Reference score' : 'Where the notes matched the score.'}</p></div>
         <div className="segmented">{tabs.map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>{label}</button>)}</div>
       </div>
       <div className="feedback-view">
         {tab === 'tempo' && <TempoChart timing={timing} />}
         {tab === 'rhythm' && <RhythmChart events={result.events} timing={timing} />}
         {tab === 'accuracy' && <AccuracySummary pitch={result.pitch} />}
-        {tab === 'notes' && <NotesView events={result.events} pitch={result.pitch} />}
+        {tab === 'notes' && <NotesView score={result.score} audioRef={audioRef} hasRecording
+          playing={playing} timingAnchors={result.timingAnchors} noteResults={result.noteResults}
+          timingMisaligned={result.timingMisaligned === true || timing.misaligned}
+          onSeek={canSeekRecording ? seekRecording : undefined} />}
       </div>
       <div className="feedback-player">
         <small>{fileName} · Playback position is shared across all views</small>
         <span>Switching tabs keeps your position</span>
         <div>
-          <button className="play-button" onClick={toggleRecording} disabled={!file}>{playing ? 'Ⅱ  Pause recording' : '▷  Play recording'}</button>
+          <button className="play-button" onClick={toggleRecording}>{playing ? 'Ⅱ  Pause recording' : '▷  Play recording'}</button>
           <span className="time">{formatAudioTime(currentTime)}</span>
-          <div className="player-line"><i style={{ width: duration ? `${(currentTime / duration) * 100}%` : '0%' }} /></div>
+          {tab === 'notes' ? <input type="range" className="audio-seek feedback-seek" min={0}
+            max={Number.isFinite(duration) ? duration : 0} step="any" disabled={!canSeekRecording}
+            value={Number.isFinite(duration) ? Math.min(currentTime, duration) : 0}
+            aria-label="Seek through recording" aria-valuetext={formatAudioTime(currentTime)}
+            onChange={(event) => seekRecording(Number(event.currentTarget.value))} />
+            : <div className="player-line"><i style={{ width: duration ? `${(currentTime / duration) * 100}%` : '0%' }} /></div>}
           <span className="time">{formatAudioTime(duration)}</span>
         </div>
-        <audio ref={audioRef} onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)} onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setCurrentTime(0) }} />
+        <audio ref={audioRef} onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)} onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={(event) => {
+          setPlaying(false)
+          setCurrentTime(event.currentTarget.currentTime)
+        }} />
       </div>
     </section>
 
@@ -302,7 +300,7 @@ function formatAudioTime(seconds: number) {
   return `${String(Math.floor(wholeSeconds / 60)).padStart(2, '0')}:${String(wholeSeconds % 60).padStart(2, '0')}`
 }
 
-function AccuracySummary({ pitch }: { pitch: Evaluation['pitch'] }) {
+function AccuracySummary({ pitch }: { pitch: EvaluationResult['pitch'] }) {
   const score = Math.max(0, Math.min(100, pitch.score))
   return <div className="accuracy-summary">
     <div className="accuracy-meter"><i style={{ width: `${score}%` }} /></div>
@@ -313,131 +311,5 @@ function AccuracySummary({ pitch }: { pitch: Evaluation['pitch'] }) {
       <span><b>{pitch.insertions}</b>extra</span>
     </div>
     <p className="accuracy-note">{pitch.correct} of {pitch.expected} reference notes matched.</p>
-  </div>
-}
-
-function NotesView({ events, pitch }: { events: AlgorithmEvent[]; pitch: Evaluation['pitch'] }) {
-  return <div className="notes-view">
-    <section className="note-panel" aria-label="Score note map">
-      <div className="note-panel-title"><span>Score note map</span><small>Tap · orange = error</small></div>
-      <NoteStaff events={events} />
-    </section>
-    <section className="note-panel" aria-label="Note accuracy grid">
-      <div className="note-panel-title"><span>Note accuracy grid</span><small>{pitch.correct} of {pitch.expected} matched</small></div>
-      <NoteGrid events={events} />
-    </section>
-  </div>
-}
-
-const fallbackStaffNotes: { midi: number; status: AlgorithmEvent['status'] }[] = [
-  { midi: 76, status: 'ok' },
-  { midi: 75, status: 'ok' },
-  { midi: 76, status: 'ok' },
-  { midi: 75, status: 'ok' },
-  { midi: 76, status: 'ok' },
-  { midi: 71, status: 'ok' },
-  { midi: 74, status: 'ok' },
-  { midi: 72, status: 'ok' },
-  { midi: 69, status: 'ok' },
-]
-
-function NoteStaff({ events }: { events: AlgorithmEvent[] }) {
-  const [active, setActive] = useState<string | null>(null)
-  const eventNotes = events.slice(0, 9).map((event, index) => {
-    const midi = [...event.expected, ...event.observed].find((pitch) => pitch > 0) ?? 60
-    return {
-      key: `event-${event.event}-${index}`,
-      midi,
-      status: event.status,
-      label: midiNoteName(midi),
-    }
-  })
-  const notes = eventNotes.length
-    ? eventNotes
-    : fallbackStaffNotes.map((note, index) => ({
-        key: `fallback-${index}`,
-        midi: note.midi,
-        status: note.status,
-        label: midiNoteName(note.midi),
-      }))
-  const low = Math.min(...notes.map((note) => note.midi))
-  const high = Math.max(...notes.map((note) => note.midi))
-  const range = high - low || 1
-
-  const play = (note: typeof notes[number]) => {
-    try {
-      playPianoNote(note.midi, 0, 0.65, 0.86)
-    } catch {
-      // Audio is an enhancement; the note map still works without it.
-    }
-    setActive(note.key)
-    window.setTimeout(() => setActive((current) => current === note.key ? null : current), 650)
-  }
-
-  return <svg className="note-staff-svg" viewBox="0 0 400 100" role="group" aria-label="Reference notes on the staff">
-    {[26, 38, 50, 62, 74].map((y) => <line key={y} className="note-staff-line" x1={30} x2={391} y1={y} y2={y} />)}
-    <text className="note-clef" x={7} y={70} aria-hidden="true">𝄞</text>
-    {notes.map((note, index) => {
-      const x = notes.length === 1 ? 80 : 64 + (index / (notes.length - 1)) * 300
-      const y = 63 - ((note.midi - low) / range) * 34
-      const statusLabel = note.status === 'wrong'
-        ? 'wrong note'
-        : note.status === 'missing'
-          ? 'missing note'
-          : note.status === 'unscored'
-            ? 'unscored note'
-            : 'note'
-      return <g
-        key={note.key}
-        className={`note-mark ${note.status === 'wrong' ? 'wrong' : ''} ${note.status === 'missing' ? 'missing' : ''} ${active === note.key ? 'playing' : ''}`}
-        role="button"
-        tabIndex={0}
-        aria-label={`Play ${note.label}, ${statusLabel}`}
-        onClick={() => play(note)}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter' || event.key === ' ') {
-            event.preventDefault()
-            play(note)
-          }
-        }}
-      >
-        <title>{note.label} · {statusLabel}</title>
-        <line className="note-stem" x1={x + 5.2} x2={x + 5.2} y1={y - 1} y2={y - 25} />
-        <ellipse className="note-head" cx={x} cy={y} rx={6.2} ry={4.4} transform={`rotate(-20 ${x} ${y})`} />
-        <text className="note-name" x={x} y={94}>{note.label}</text>
-      </g>
-    })}
-  </svg>
-}
-
-function NoteGrid({ events }: { events: AlgorithmEvent[] }) {
-  const notes = events.map((event) => {
-    const midi = [...event.expected, ...event.observed].find((pitch) => pitch > 0) ?? 60
-    return { event, midi }
-  })
-  if (!notes.length) return <p className="chart-note">No note positions were available for this take.</p>
-  const low = Math.min(...notes.map((note) => note.midi))
-  const high = Math.max(...notes.map((note) => note.midi))
-  const range = high - low || 1
-
-  return <div className="note-grid" role="img" aria-label="Note accuracy grid: one bar per note event">
-    {notes.map(({ event, midi }, index) => {
-      const ratio = (midi - low) / range
-      const left = 2 + (index / Math.max(1, notes.length - 1)) * 96
-      const height = 12 + Math.min(Math.max(event.beats, 1), 4) * 4
-      const state = event.status === 'wrong'
-        ? 'wrong'
-        : event.status === 'missing'
-          ? 'missing'
-          : event.status === 'unscored'
-            ? 'unscored'
-            : ''
-      return <span
-        key={`${event.event}-${index}`}
-        className={`note-bar ${state}`}
-        title={`${midiNoteName(midi)} · ${event.status}`}
-        style={{ left: `${left}%`, bottom: `${12 + ratio * 70}%`, height: `${height}%` }}
-      />
-    })}
   </div>
 }

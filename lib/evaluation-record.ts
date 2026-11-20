@@ -1,4 +1,5 @@
-import type { AlgorithmEvent } from '@/lib/timing'
+import type { ScoreFeedback } from '@/lib/score'
+import type { AlgorithmEvent, AnalysisResult } from '@/lib/timing'
 
 export type SongId = 'elise' | 'joy'
 
@@ -14,7 +15,13 @@ export type PitchSummary = {
   insertions: number
 }
 
-export type EvaluationRecord = {
+export type EvaluationResult = AnalysisResult & ScoreFeedback & {
+  reference_bpm: number
+  pitch: PitchSummary
+  savedAt?: string
+}
+
+export type EvaluationRecord = Partial<ScoreFeedback> & {
   id: string
   createdAt: string
   song: SongId

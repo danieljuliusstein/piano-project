@@ -47,7 +47,7 @@ import librosa
 import numpy as np
 from scipy.ndimage import median_filter, uniform_filter1d
 
-from score_models import get_score_model, midi_note_name
+from score_models import ScoreModel, ScoreNote, get_score_model, midi_note_name
 
 
 @dataclass(frozen=True)
@@ -111,6 +111,11 @@ class Config:
     # Expressed as a fraction so it scales with tempo.
     attack_window_fraction: float = 0.5
     attack_lookback_frames: int = 2
+    # Report off-score attacks only with clear spectral evidence. These dB
+    # margins are measured against the recording's adaptive background.
+    extra_minimum_rise_db: float = 4.5
+    extra_minimum_margin_db: float = 9.0
+    extra_reference_fraction: float = 0.9
 
     # --- performance extent ---------------------------------------------
     # The recording contains lead-in before the first key press and tail
@@ -262,7 +267,7 @@ def cqt_onset(waveform: np.ndarray, config: Config) -> np.ndarray:
 
 
 def build_evidence(waveform: np.ndarray, pitches: np.ndarray,
-                   config: Config) -> Evidence:
+                   config: Config, reference_pitches: range | None = None) -> Evidence:
     """Harmonic fingerprint score per pitch per frame, read from the STFT."""
     contrast, frequencies = stft_contrast(waveform, config)
     onset = cqt_onset(waveform, config)
@@ -305,7 +310,12 @@ def build_evidence(waveform: np.ndarray, pitches: np.ndarray,
     # so the level that means "sounding" is not the same for C3 as for E5.
     # This is the adaptive, pitch-dependent thresholding used in the
     # score-informed literature [Wang et al. 2017].
-    global_threshold = otsu_threshold(fingerprint.ravel())
+    # Keep the alignment and legacy grading thresholds calibrated to the
+    # score's pitch range even when the additional-note search is wider.
+    reference = fingerprint if reference_pitches is None else fingerprint[
+        (pitches >= reference_pitches.start) & (pitches < reference_pitches.stop)
+    ]
+    global_threshold = otsu_threshold(reference.ravel())
     # Per-pitch attack: the half-wave-rectified rise of the fingerprint.
     #
     # This is the quantity level cannot supply. A note still ringing from
@@ -357,23 +367,21 @@ class Event:
     start_beat: float
     beats: float
     pitches: tuple[int, ...]
+    notes: tuple[ScoreNote, ...] = ()
 
 
-def build_events(score) -> list[Event]:
+def build_events(score: ScoreModel) -> list[Event]:
     """One event per notated attack point, melody and harmony combined."""
-    points: dict[float, set[int]] = {}
-    for track in (score.melody, score.harmony):
-        beat = 0.0
-        for pitch, duration in zip(track.pitches, track.durations_beats):
-            if pitch > 0:
-                points.setdefault(round(beat, 6), set()).add(int(pitch))
-            beat += duration
+    points: dict[float, list[ScoreNote]] = {}
+    for note in score.notes():
+        points.setdefault(note.start_beat, []).append(note)
     ordered = sorted(points)
     events = []
     for index, start in enumerate(ordered):
         end = ordered[index + 1] if index + 1 < len(ordered) else start + 1.0
-        events.append(Event(index, start, end - start,
-                            tuple(sorted(points[start]))))
+        notes = tuple(points[start])
+        pitches = tuple(sorted({note.midi for note in notes}))
+        events.append(Event(index, start, end - start, pitches, notes))
     return events
 
 
@@ -465,6 +473,14 @@ def viterbi(events: list[Event], evidence: Evidence,
 # Grading
 # ----------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class NoteMatch:
+    score_note_id: str | None
+    status: str
+    expected_midi: int | None
+    heard_midi: int | None
+
+
 @dataclass
 class Verdict:
     event: int
@@ -474,6 +490,86 @@ class Verdict:
     start_seconds: float
     end_seconds: float
     margin_db: float
+    note_matches: tuple[NoteMatch, ...] = ()
+
+
+def find_extra_pitches(expected: tuple[int, ...], heard: set[int], levels: np.ndarray,
+                       rises: np.ndarray, evidence: Evidence, config: Config) -> list[int]:
+    if not heard:
+        return []
+
+    # Use the established attacks at this onset to rule out weak leakage and
+    # harmonics that the fingerprint can otherwise mistake for separate keys.
+    heard_rows = [evidence.index_of[pitch] for pitch in heard]
+    level_margin = levels - evidence.threshold
+    minimum_rise = max(config.extra_minimum_rise_db,
+                       config.extra_reference_fraction * max(rises[heard_rows]))
+    minimum_margin = max(config.extra_minimum_margin_db,
+                         config.extra_reference_fraction * max(level_margin[heard_rows]))
+    harmonic_steps = {round(12 * np.log2(harmonic)) for harmonic in config.harmonics if harmonic > 1}
+    possible_rows = np.flatnonzero(
+        (rises > evidence.attack_threshold) & (rises >= minimum_rise) & (level_margin >= minimum_margin)
+    )
+
+    extras = []
+    # Consider lower fundamentals first so their upper partials do not become
+    # additional errors when the fundamental itself is outside the score.
+    for row in sorted(possible_rows, key=lambda row: evidence.pitches[row]):
+        pitch = int(evidence.pitches[row])
+        if pitch in expected or pitch in heard or any(abs(pitch - other) in harmonic_steps for other in heard):
+            continue
+        if any(pitch - fundamental in harmonic_steps for fundamental in extras):
+            continue
+        neighbours = (
+            rises[evidence.index_of[other]]
+            for other in range(pitch - config.neighbourhood_semitones, pitch + config.neighbourhood_semitones + 1)
+            if other != pitch and other in evidence.index_of
+        )
+        if all(rises[row] > rise for rise in neighbours):
+            extras.append(pitch)
+    return extras
+
+
+def match_notes(event: Event, present: list[int], rivals_by_pitch: dict[int, dict[int, float]],
+                levels: np.ndarray, rises: np.ndarray, evidence: Evidence,
+                config: Config) -> tuple[NoteMatch, ...]:
+    """Keep a distinct result for every note at an aligned onset."""
+    candidates = {}
+    for rivals in rivals_by_pitch.values():
+        for pitch, rise in rivals.items():
+            row = evidence.index_of[pitch]
+            if rise > evidence.attack_threshold[row] and levels[row] > evidence.threshold[row]:
+                candidates[pitch] = rise
+
+    # Reserve each heard pitch for at most one substitution. Prefer stronger
+    # attacks, then the closest expected pitch when the same attack could fit two.
+    pairs = sorted(
+        (-candidates[heard], abs(expected - heard), expected, heard)
+        for expected, rivals in rivals_by_pitch.items() if expected not in present
+        for heard in rivals if heard in candidates
+    )
+    replacements: dict[int, int] = {}
+    used = set()
+    for _, _, expected, heard in pairs:
+        if expected not in replacements and heard not in used:
+            replacements[expected] = heard
+            used.add(heard)
+
+    matches = []
+    for note in event.notes:
+        if note.midi in present:
+            matches.append(NoteMatch(note.id, "matched", note.midi, note.midi))
+        elif note.midi in replacements:
+            matches.append(NoteMatch(note.id, "wrong", note.midi, replacements[note.midi]))
+        else:
+            matches.append(NoteMatch(note.id, "missing", note.midi, None))
+
+    # A matched attack corroborates the onset before we add unrelated pitches.
+    if present:
+        heard = set(present) | used
+        for pitch in find_extra_pitches(event.pitches, heard, levels, rises, evidence, config):
+            matches.append(NoteMatch(None, "extra", None, pitch))
+    return tuple(matches)
 
 
 def grade(events: list[Event], spans: list[tuple[int, int]],
@@ -512,13 +608,16 @@ def grade(events: list[Event], spans: list[tuple[int, int]],
         attack_window = slice(max(0, start - config.attack_lookback_frames),
                               min(frames, start + opening))
 
+        levels = evidence.fingerprint[:, span].max(axis=1)
+        rises = evidence.attack[:, attack_window].max(axis=1)
         present, substitutes, margins = [], [], []
+        rivals_by_pitch = {}
         for pitch in event.pitches:
             if pitch not in evidence.index_of:
                 continue
             row = evidence.index_of[pitch]
-            level = float(evidence.fingerprint[row, span].max())
-            rise = float(evidence.attack[row, attack_window].max())
+            level = float(levels[row])
+            rise = float(rises[row])
 
             rivals = {}
             for offset in range(-config.neighbourhood_semitones,
@@ -528,8 +627,8 @@ def grade(events: list[Event], spans: list[tuple[int, int]],
                     continue
                 if other not in evidence.index_of:
                     continue
-                rivals[other] = float(
-                    evidence.attack[evidence.index_of[other], attack_window].max())
+                rivals[other] = float(rises[evidence.index_of[other]])
+            rivals_by_pitch[pitch] = rivals
             loudest = max(rivals, key=rivals.get) if rivals else None
 
             sounding = level > evidence.threshold[row]
@@ -558,7 +657,9 @@ def grade(events: list[Event], spans: list[tuple[int, int]],
         out.append(Verdict(event.index, status, event.pitches,
                            tuple(sorted(present or substitutes)),
                            start * seconds, end * seconds,
-                           min(margins) if margins else -np.inf))
+                           min(margins) if margins else -np.inf,
+                           match_notes(event, present, rivals_by_pitch, levels,
+                                       rises, evidence, config)))
     return out
 
 
@@ -593,14 +694,14 @@ def analyse(path: str, model_name: str, config: Config | None = None):
     score = get_score_model(model_name)
     waveform = load_audio(path, config.sample_rate)
     waveform, trim_index = librosa.effects.trim(waveform, top_db=55.0)
-    trim_offset = trim_index[0] / config.sample_rate
+    trim_offset = int(trim_index[0]) / config.sample_rate
 
     events = build_events(score)
     span = range(min(min(e.pitches) for e in events) - config.neighbourhood_semitones,
                  max(max(e.pitches) for e in events) + config.neighbourhood_semitones + 1)
-    pitches = np.array(sorted(span))
+    pitches = np.arange(min(21, span.start), max(109, span.stop))
 
-    evidence = build_evidence(waveform, pitches, config)
+    evidence = build_evidence(waveform, pitches, config, reference_pitches=span)
     first, last = performance_extent(evidence, config)
     inside = crop(evidence, first, last)
     spans = viterbi(events, inside, config)

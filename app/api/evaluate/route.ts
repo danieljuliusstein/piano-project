@@ -4,21 +4,13 @@ import { existsSync, promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { analyzeTiming, type AlgorithmEvent } from '@/lib/timing'
-import type { EvaluationRecord, PitchSummary } from '@/lib/evaluation-record'
+import { analyzeTiming } from '@/lib/timing'
+import type { EvaluationRecord, EvaluationResult } from '@/lib/evaluation-record'
 import { saveEvaluation } from '@/lib/evaluation-store'
 
 const execFileAsync = promisify(execFile)
 const MAX_FILE_SIZE = 25 * 1024 * 1024
 const ALLOWED_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a'])
-
-type AnalyzerResult = {
-  source: string
-  model: string
-  reference_bpm: number
-  events: AlgorithmEvent[]
-  pitch: PitchSummary
-}
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -62,7 +54,7 @@ export async function POST(request: Request) {
       [script, '--audio', temporaryPath, '--model', model],
       { cwd: path.join(process.cwd(), 'python'), maxBuffer: 4 * 1024 * 1024 },
     )
-    const result = JSON.parse(stdout.trim()) as AnalyzerResult
+    const result = JSON.parse(stdout.trim()) as EvaluationResult
     result.source = file.name
 
     const timing = analyzeTiming(result.events)
@@ -88,6 +80,10 @@ export async function POST(request: Request) {
         : Math.round((noteAccuracy + rhythmAccuracy) / 2),
       pitch: result.pitch,
       events: result.events,
+      score: result.score,
+      noteResults: result.noteResults,
+      timingAnchors: result.timingAnchors,
+      timingMisaligned: result.timingMisaligned,
     }
 
     try {
