@@ -1,4 +1,8 @@
+'use client'
+
+import type { MouseEvent } from 'react'
 import { tempoTrend, type AlgorithmEvent, type TimingSummary } from '@/lib/timing'
+import { eventRange, rangeFraction, rangeSeconds, type Playback } from '@/lib/playback'
 
 // The SVG uses the chart's own pixel height, so the three axis labels,
 // which globals.css places at 0px, 50px and 100px, line up with the data.
@@ -16,7 +20,8 @@ function formatTime(seconds: number) {
 }
 
 // targetBpm is the score's reference tempo, in the same beat units as the player's tempo.
-export function TempoChart({ timing, events, targetBpm, song }: { timing: TimingSummary; events: AlgorithmEvent[]; targetBpm: number | null; song: TempoSong }) {
+// playback is null when there is no audio to follow; then the chart has no playhead.
+export function TempoChart({ timing, events, targetBpm, song, playback = null }: { timing: TimingSummary; events: AlgorithmEvent[]; targetBpm: number | null; song: TempoSong; playback?: Playback | null }) {
   const measured = timing.points.filter((p) => p.bpm !== null)
   if (timing.misaligned || measured.length < 2 || timing.averageBpm === null) {
     return <p className="chart-note">We couldn't follow the timing of this recording, so there is no tempo graph for it.</p>
@@ -27,9 +32,16 @@ export function TempoChart({ timing, events, targetBpm, song }: { timing: Timing
   const plotted = targetBpm === null ? [...bpms, timing.averageBpm] : [...bpms, timing.averageBpm, targetBpm]
   const low = Math.floor(Math.min(...plotted) / 10) * 10
   const high = Math.max(low + 10, Math.ceil(Math.max(...plotted) / 10) * 10)
-  const start = timing.points[0].seconds
-  const end = timing.points[timing.points.length - 1].seconds
+  // The same time span as the rhythm chart and Notes grid, so the playhead lines up across tabs.
+  const range = eventRange(events)
+  const { start, end } = range
   const x = (seconds: number) => ((seconds - start) / (end - start)) * WIDTH
+  const playheadAt = playback ? rangeFraction(range, playback.seconds) : null
+  const seekTo = (event: MouseEvent<HTMLDivElement>) => {
+    if (!playback) return
+    const box = event.currentTarget.getBoundingClientRect()
+    playback.onSeek(rangeSeconds(range, (event.clientX - box.left) / box.width))
+  }
   const y = (bpm: number) => ((high - bpm) / (high - low)) * LABEL_SPAN
 
   // Each segment joins two neighbouring measured points. Untrusted events break the
@@ -77,7 +89,7 @@ export function TempoChart({ timing, events, targetBpm, song }: { timing: Timing
       <span className="reference-line" /> Your average · {average}
       {target !== null && <><span className="target-line" /> Target · {target}</>}
     </div>
-    <div className="tempo-chart">
+    <div className={`tempo-chart${playback ? ' seekable' : ''}`} onClick={seekTo}>
       <span>{high}</span><span>{(high + low) / 2}</span><span>{low}</span>
       <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} preserveAspectRatio="none" aria-label={`Tempo over time, averaging ${average} ${song.beatSymbol} per minute${target === null ? '' : ` against a target of ${target}`}`}>
         {targetBpm !== null && <path d={`M0 ${y(targetBpm).toFixed(1)} H${WIDTH}`} style={{ stroke: 'var(--ink)', strokeWidth: 2, strokeDasharray: '2 5' }} />}
@@ -85,6 +97,7 @@ export function TempoChart({ timing, events, targetBpm, song }: { timing: Timing
         <path d={edgePath} style={{ strokeDasharray: '5 6', opacity: 0.45, strokeLinecap: 'round' }} />
         <path d={reliablePath} style={{ strokeLinecap: 'round', strokeLinejoin: 'round' }} />
       </svg>
+      {playheadAt !== null && <i className="playhead" style={{ left: `${playheadAt * 100}%` }} aria-hidden="true" />}
       <div className="chart-axis">{[0, 0.25, 0.5, 0.75, 1].map((f) => <span key={f}>{formatTime(start + f * (end - start))}</span>)}</div>
     </div>
     <p className="chart-note">
