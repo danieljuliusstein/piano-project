@@ -16,7 +16,7 @@ import { ProgressScreen } from '@/components/progress-screen'
 import { midiNoteName } from '@/lib/performance'
 import { playPianoNote } from '@/lib/piano-audio'
 import { evaluateRecording, type Evaluation } from '@/lib/evaluation-client'
-import { defaultScoreCatalog, scoreCatalogFromBackend, type BackendScore, type Score } from '@/lib/score-catalog'
+import { defaultScoreCatalog, localScoreCatalog, scoreCatalogFromBackend, type BackendScore, type Score } from '@/lib/score-catalog'
 
 const sample = sampleJson as AnalysisResult
 type Screen = 'new' | 'upload' | 'feedback' | 'progress' | 'how'
@@ -24,8 +24,9 @@ type Song = string
 
 export default function Page() {
   const [screen, setScreen] = useState<Screen>('new')
-  const [song, setSong] = useState<Song>('ode_melody')
+  const [song, setSong] = useState<Song>('ode_harmony')
   const [songs, setSongs] = useState<Record<string, Score>>(defaultScoreCatalog)
+  const [scoreCatalogWarning, setScoreCatalogWarning] = useState<string | null>(null)
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null)
   const [evaluationError, setEvaluationError] = useState<string | null>(null)
@@ -46,16 +47,17 @@ export default function Page() {
         if (!response.ok || !Array.isArray(payload.scores)) {
           throw new Error(payload.error ?? 'Unable to load supported scores.')
         }
-        return scoreCatalogFromBackend(payload.scores)
+        return { ...localScoreCatalog, ...scoreCatalogFromBackend(payload.scores) }
       })
       .then((catalog) => {
         if (Object.keys(catalog).length === 0) return
         setSongs(catalog)
         setSong((current) => catalog[current] ? current : Object.keys(catalog)[0])
+        setScoreCatalogWarning(null)
       })
       .catch((error: unknown) => {
         if (error instanceof Error && error.name === 'AbortError') return
-        console.error('Unable to load backend score catalog:', error)
+        setScoreCatalogWarning('FastAPI is unavailable. Für Elise and Ode to Joy can use the local Python analyzer when its requirements are installed; the other scores need FastAPI.')
       })
     return () => controller.abort()
   }, [])
@@ -98,6 +100,7 @@ export default function Page() {
           <Eyebrow>NEW EVALUATION</Eyebrow>
           <h1>What would you like to play?</h1>
           <p className="lede">Choose a song, then add a recording. We’ll compare your performance with the reference score.</p>
+          {scoreCatalogWarning && <div className="info-note" role="status"><Info size={19} />{scoreCatalogWarning}</div>}
 
           <section className="form-section">
             <h2>1. Choose your song</h2>
@@ -108,7 +111,7 @@ export default function Page() {
                   <span className="song-info"><strong>{songs[id].title}</strong><small>{songs[id].artist}</small></span>
                   <span className="radio">{song === id && <span />}</span>
                   <span className={`tag ${id.includes('canon') ? 'orange' : ''}`}>{songs[id].level}</span>
-                  <small className="song-detail">{songs[id].detail}</small>
+                  <small className="song-detail">{songs[id].detail} · {songs[id].evaluator}</small>
                 </button>
               ))}
             </div>

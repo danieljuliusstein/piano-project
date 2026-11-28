@@ -20,6 +20,7 @@ export type Score = {
   beatSymbol: string
   beatsPerBar: number
   pickupBeats: number
+  evaluator: 'Local Python' | 'FastAPI'
 }
 
 function beatsPerBar(timeSignature: string) {
@@ -42,42 +43,44 @@ export function scoreFromBackend(score: BackendScore): Score {
     beatSymbol: beat,
     beatsPerBar: beatsPerBar(score.time_signature),
     pickupBeats: 0,
+    evaluator: 'FastAPI',
   }
 }
 
 export function scoreCatalogFromBackend(scores: BackendScore[]) {
   return Object.fromEntries(
     scores
-      .filter((score) => score.active)
+      .filter((score) => score.active && score.score_id !== 'ode_melody' && score.score_id !== 'ode_harmony')
       .map((score) => [score.score_id, scoreFromBackend(score)]),
   ) as Record<string, Score>
 }
 
-export const defaultScoreCatalog: Record<string, Score> = {
-  ode_melody: scoreFromBackend({
-    score_id: 'ode_melody',
-    version: '1.0',
-    title: 'Ode to Joy (Melody)',
-    composer: 'Ludwig van Beethoven',
-    section: 'Main Theme — bars 1–4',
-    reference_bpm: 120,
-    time_signature: '4/4',
-    difficulty: 'beginner',
-    supported_hands: ['rh'],
-    active: true,
-  }),
-  ode_harmony: scoreFromBackend({
-    score_id: 'ode_harmony',
-    version: '1.0',
-    title: 'Ode to Joy (Two Hands)',
-    composer: 'Ludwig van Beethoven',
-    section: 'Main Theme — bars 1–4',
-    reference_bpm: 120,
-    time_signature: '4/4',
-    difficulty: 'beginner',
-    supported_hands: ['both'],
-    active: true,
-  }),
+export const localScoreCatalog: Record<string, Score> = {
+  ode_harmony: {
+    title: 'Ode to Joy',
+    artist: 'Ludwig van Beethoven',
+    level: 'Beginner',
+    detail: 'Main theme · Both hands · ♩ = 136',
+    meter: '4/4',
+    beatSymbol: '♩',
+    beatsPerBar: 4,
+    pickupBeats: 0,
+    evaluator: 'Local Python',
+  },
+  fur_elise_harmony: {
+    title: 'Für Elise',
+    artist: 'Ludwig van Beethoven',
+    level: 'Intermediate',
+    detail: 'Opening section · Both hands · ♪ = 136',
+    meter: '3/8',
+    beatSymbol: '♪',
+    beatsPerBar: 3,
+    pickupBeats: 1,
+    evaluator: 'Local Python',
+  },
+}
+
+const defaultFastApiScoreCatalog: Record<string, Score> = {
   c_major_rh: scoreFromBackend({
     score_id: 'c_major_rh',
     version: '1.0',
@@ -150,4 +153,9 @@ export const defaultScoreCatalog: Record<string, Score> = {
     supported_hands: ['both'],
     active: true,
   }),
+}
+
+export const defaultScoreCatalog: Record<string, Score> = {
+  ...localScoreCatalog,
+  ...defaultFastApiScoreCatalog,
 }

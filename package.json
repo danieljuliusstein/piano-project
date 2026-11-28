@@ -7,7 +7,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "setup:python": "python3 -m venv .venv && .venv/bin/python -m pip install -r python/requirements.txt"
+    "setup:python": "node scripts/setup-python.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.5.0",

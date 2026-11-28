@@ -9,6 +9,7 @@ type Song = {
   level: string
   detail: string
   meter: string
+  evaluator: 'Local Python' | 'FastAPI'
 }
 
 export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, evaluating, error }: { song: Song; file: File | null; onFileChange: (value: File | null) => void; onBack: () => void; onEvaluate: () => void; evaluating: boolean; error: string | null }) {
@@ -106,6 +107,7 @@ export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, eva
         <span className="outline-tag">{song.detail.split(' · ').slice(0, 2).join(' · ')}</span>
         <hr />
         <dl>
+          <dt>Evaluator</dt><dd>{song.evaluator}</dd>
           <dt>Difficulty</dt><dd>{song.level}</dd>
           <dt>Reference tempo</dt><dd>{song.detail.split(' · ')[2]}</dd>
           <dt>Time signature</dt><dd>{song.meter}</dd>
