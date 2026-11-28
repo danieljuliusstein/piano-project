@@ -2673,3 +2673,77 @@ button:not(:disabled) {
     display:none;
   }
 }
+
+/* Playback sync: a line marking the moment being heard, on the tempo chart,
+   rhythm roll and Notes grid. All three use the same time span, so it marks
+   the same moment whichever tab is open. */
+.playhead {
+  position:absolute;
+  z-index:1;
+  width:2px;
+  margin-left:-1px;
+  background:var(--ink);
+  pointer-events:none;
+}
+.tempo-chart .playhead {
+  top:-6px;
+  bottom:0;
+}
+.tempo-chart .playhead::before {
+  content:"";
+  position:absolute;
+  top:-3px;
+  left:-3px;
+  width:8px;
+  height:8px;
+  border-radius:50%;
+  background:var(--ink);
+}
+.note-grid span.playhead {
+  top:0;
+  bottom:0;
+  width:2px;
+  min-height:0;
+  border-radius:0;
+  transform:none;
+  background:var(--ink);
+  opacity:.55;
+}
+.note-grid span.current {
+  width:4px;
+  background:var(--blue);
+  box-shadow:0 0 0 2px rgba(65,111,157,.25);
+}
+.tempo-chart.seekable,.rhythm-roll.seekable,.note-grid.seekable {
+  cursor:pointer;
+}
+
+/* Draggable player bar: drag or click to move through the recording,
+   or focus it and use the left and right arrow keys (1 second per press). */
+.player-line.scrubbable {
+  cursor:pointer;
+  touch-action:none;
+}
+.player-line.scrubbable::before {
+  /* A taller invisible area, so the thin bar is easy to grab. */
+  content:"";
+  position:absolute;
+  inset:-9px 0;
+}
+.player-line.scrubbable:focus-visible {
+  outline:2px solid var(--blue);
+  outline-offset:6px;
+  border-radius:2px;
+}
+.player-handle {
+  position:absolute;
+  top:50%;
+  width:14px;
+  height:14px;
+  border-radius:50%;
+  background:var(--blue);
+  border:2px solid #fff;
+  box-shadow:0 1px 3px rgba(0,0,0,.3);
+  transform:translate(-50%,-50%);
+  pointer-events:none;
+}

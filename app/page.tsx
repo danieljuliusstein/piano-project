@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import {
   Check,
   Info,
@@ -14,6 +14,7 @@ import { RhythmChart } from '@/components/rhythm-chart'
 import { UploadScreen } from '@/components/cadence/upload-screen'
 import { ProgressScreen } from '@/components/progress-screen'
 import { midiNoteName } from '@/lib/performance'
+import { currentEventIndex, eventRange, rangeFraction, rangeSeconds, type Playback } from '@/lib/playback'
 import { playPianoNote } from '@/lib/piano-audio'
 import { evaluateRecording, type Evaluation } from '@/lib/evaluation-client'
 import { defaultScoreCatalog, localScoreCatalog, scoreCatalogFromBackend, type BackendScore, type Score } from '@/lib/score-catalog'
@@ -203,13 +204,52 @@ function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluatio
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const audioRef = useRef<HTMLAudioElement>(null)
-  const result = evaluation ?? {
+  // Memoised because the playhead re-renders this screen on every frame while audio plays.
+  const result = useMemo(() => evaluation ?? {
     ...sample,
     // Same as REFERENCE_BPM in python/score_models.py, which uploaded results report.
     reference_bpm: 60 / 0.44,
     pitch: { score: 89, precision: 0.89, recall: 0.89, f1: 0.89, correct: 57, expected: 64, missing: 3, wrong: 4, insertions: 1 },
+  }, [evaluation])
+  const timing = useMemo(() => analyzeTiming(result.events), [result])
+
+  // The audio element only reports its position about four times a second, so while
+  // it plays, read the position on every screen refresh to keep the playhead smooth.
+  useEffect(() => {
+    if (!playing) return
+    let frame = 0
+    const tick = () => {
+      if (audioRef.current) setCurrentTime(audioRef.current.currentTime)
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [playing])
+
+  const seek = (seconds: number) => {
+    const audio = audioRef.current
+    if (!audio || !file) return
+    audio.currentTime = seconds
+    setCurrentTime(seconds)
   }
-  const timing = analyzeTiming(result.events)
+  // Dragging along the player bar moves through the recording, playing or paused.
+  // Pointer capture keeps the drag going even if the pointer slides off the thin bar.
+  const scrubTo = (event: PointerEvent<HTMLDivElement>) => {
+    if (!duration) return
+    const box = event.currentTarget.getBoundingClientRect()
+    seek(Math.min(1, Math.max(0, (event.clientX - box.left) / box.width)) * duration)
+  }
+  const scrubKeys = (event: KeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0
+    if (!step || !duration) return
+    event.preventDefault()
+    seek(Math.min(duration, Math.max(0, currentTime + step)))
+  }
+  const progress = duration ? `${(currentTime / duration) * 100}%` : '0%'
+
+  // Only an uploaded take has audio to follow; the built-in sample has none.
+  const playback: Playback | null = file ? { seconds: currentTime, playing, onSeek: seek } : null
+
   useEffect(() => {
     if (!file || !audioRef.current) return
     const audio = audioRef.current
@@ -262,10 +302,10 @@ function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluatio
         <div className="segmented">{tabs.map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>{label}</button>)}</div>
       </div>
       <div className="feedback-view">
-        {tab === 'tempo' && <TempoChart timing={timing} events={result.events} targetBpm={result.reference_bpm} song={song} />}
-        {tab === 'rhythm' && <RhythmChart events={result.events} timing={timing} />}
+        {tab === 'tempo' && <TempoChart timing={timing} events={result.events} targetBpm={result.reference_bpm} song={song} playback={playback} />}
+        {tab === 'rhythm' && <RhythmChart events={result.events} timing={timing} playback={playback} />}
         {tab === 'accuracy' && <AccuracySummary pitch={result.pitch} />}
-        {tab === 'notes' && <NotesView events={result.events} pitch={result.pitch} />}
+        {tab === 'notes' && <NotesView events={result.events} pitch={result.pitch} playback={playback} />}
       </div>
       <div className="feedback-player">
         <small>{fileName} · Playback position is shared across all views</small>
@@ -273,7 +313,22 @@ function FeedbackScreen({ evaluation, file, fileName, song, onNew }: { evaluatio
         <div>
           <button className="play-button" onClick={toggleRecording} disabled={!file}>{playing ? 'Ⅱ  Pause recording' : '▷  Play recording'}</button>
           <span className="time">{formatAudioTime(currentTime)}</span>
-          <div className="player-line"><i style={{ width: duration ? `${(currentTime / duration) * 100}%` : '0%' }} /></div>
+          <div
+            className={`player-line${file ? ' scrubbable' : ''}`}
+            role="slider"
+            tabIndex={file ? 0 : -1}
+            aria-label="Playback position"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(duration)}
+            aria-valuenow={Math.round(currentTime)}
+            aria-valuetext={`${formatAudioTime(currentTime)} of ${formatAudioTime(duration)}`}
+            onPointerDown={(event) => { if (!file) return; event.currentTarget.setPointerCapture(event.pointerId); scrubTo(event) }}
+            onPointerMove={(event) => { if (event.currentTarget.hasPointerCapture(event.pointerId)) scrubTo(event) }}
+            onKeyDown={scrubKeys}
+          >
+            <i style={{ width: progress }} />
+            {file && <b className="player-handle" style={{ left: progress }} />}
+          </div>
           <span className="time">{formatAudioTime(duration)}</span>
         </div>
         <audio ref={audioRef} onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)} onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setCurrentTime(0) }} />
@@ -306,15 +361,17 @@ function AccuracySummary({ pitch }: { pitch: Evaluation['pitch'] }) {
   </div>
 }
 
-function NotesView({ events, pitch }: { events: AlgorithmEvent[]; pitch: Evaluation['pitch'] }) {
+function NotesView({ events, pitch, playback }: { events: AlgorithmEvent[]; pitch: Evaluation['pitch']; playback: Playback | null }) {
+  // The note being heard right now, highlighted in both panels while the recording plays.
+  const current = playback && events.length ? currentEventIndex(events, playback.seconds) : null
   return <div className="notes-view">
     <section className="note-panel" aria-label="Score note map">
       <div className="note-panel-title"><span>Score note map</span><small>Tap · orange = error</small></div>
-      <NoteStaff events={events} />
+      <NoteStaff events={events} current={current} />
     </section>
     <section className="note-panel" aria-label="Note accuracy grid">
       <div className="note-panel-title"><span>Note accuracy grid</span><small>{pitch.correct} of {pitch.expected} matched</small></div>
-      <NoteGrid events={events} />
+      <NoteGrid events={events} current={current} playback={playback} />
     </section>
   </div>
 }
@@ -331,7 +388,7 @@ const fallbackStaffNotes: { midi: number; status: AlgorithmEvent['status'] }[] =
   { midi: 69, status: 'ok' },
 ]
 
-function NoteStaff({ events }: { events: AlgorithmEvent[] }) {
+function NoteStaff({ events, current }: { events: AlgorithmEvent[]; current: number | null }) {
   const [active, setActive] = useState<string | null>(null)
   const eventNotes = events.slice(0, 9).map((event, index) => {
     const midi = [...event.expected, ...event.observed].find((pitch) => pitch > 0) ?? 60
@@ -379,7 +436,7 @@ function NoteStaff({ events }: { events: AlgorithmEvent[] }) {
             : 'note'
       return <g
         key={note.key}
-        className={`note-mark ${note.status === 'wrong' ? 'wrong' : ''} ${note.status === 'missing' ? 'missing' : ''} ${active === note.key ? 'playing' : ''}`}
+        className={`note-mark ${note.status === 'wrong' ? 'wrong' : ''} ${note.status === 'missing' ? 'missing' : ''} ${active === note.key || (eventNotes.length > 0 && current === index) ? 'playing' : ''}`}
         role="button"
         tabIndex={0}
         aria-label={`Play ${note.label}, ${statusLabel}`}
@@ -400,7 +457,10 @@ function NoteStaff({ events }: { events: AlgorithmEvent[] }) {
   </svg>
 }
 
-function NoteGrid({ events }: { events: AlgorithmEvent[] }) {
+// The grid leaves 2% at each side, so bars and the playhead use 2 + fraction × 96.
+const GRID_MARGIN = 2
+
+function NoteGrid({ events, current, playback }: { events: AlgorithmEvent[]; current: number | null; playback: Playback | null }) {
   const notes = events.map((event) => {
     const midi = [...event.expected, ...event.observed].find((pitch) => pitch > 0) ?? 60
     return { event, midi }
@@ -409,11 +469,29 @@ function NoteGrid({ events }: { events: AlgorithmEvent[] }) {
   const low = Math.min(...notes.map((note) => note.midi))
   const high = Math.max(...notes.map((note) => note.midi))
   const range = high - low || 1
+  // Bars are placed by when they were played, on the same time span as the
+  // tempo and rhythm charts, so the playhead lines up with the bars it passes.
+  const timeRange = eventRange(events)
+  const toLeft = (fraction: number) => GRID_MARGIN + fraction * (100 - 2 * GRID_MARGIN)
+  const playheadAt = playback ? rangeFraction(timeRange, playback.seconds) : null
 
-  return <div className="note-grid" role="img" aria-label="Note accuracy grid: one bar per note event">
+  const seekTo = (event: MouseEvent<HTMLDivElement>) => {
+    if (!playback) return
+    const box = event.currentTarget.getBoundingClientRect()
+    const percent = ((event.clientX - box.left) / box.width) * 100
+    playback.onSeek(rangeSeconds(timeRange, (percent - GRID_MARGIN) / (100 - 2 * GRID_MARGIN)))
+  }
+
+  return <div
+    className={`note-grid${playback ? ' seekable' : ''}`}
+    role="img"
+    aria-label="Note accuracy grid: one bar per note event"
+    onClick={seekTo}
+  >
+    {playheadAt !== null && <span className="playhead" style={{ left: `${toLeft(playheadAt)}%` }} />}
     {notes.map(({ event, midi }, index) => {
       const ratio = (midi - low) / range
-      const left = 2 + (index / Math.max(1, notes.length - 1)) * 96
+      const left = toLeft(rangeFraction(timeRange, event.start_seconds) ?? 0)
       const height = 12 + Math.min(Math.max(event.beats, 1), 4) * 4
       const state = event.status === 'wrong'
         ? 'wrong'
@@ -424,7 +502,7 @@ function NoteGrid({ events }: { events: AlgorithmEvent[] }) {
             : ''
       return <span
         key={`${event.event}-${index}`}
-        className={`note-bar ${state}`}
+        className={`note-bar ${state} ${current === index ? 'current' : ''}`}
         title={`${midiNoteName(midi)} · ${event.status}`}
         style={{ left: `${left}%`, bottom: `${12 + ratio * 70}%`, height: `${height}%` }}
       />

@@ -1,8 +1,9 @@
 'use client'
 
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type PointerEvent } from 'react'
 import { midiNoteName } from '@/lib/performance'
 import type { AlgorithmEvent, TimingPoint, TimingSummary } from '@/lib/timing'
+import { currentEventIndex, eventRange, rangeFraction, rangeSeconds, type Playback } from '@/lib/playback'
 
 // Rows keep the .expected-row / .played-row look from globals.css, but blocks are
 // placed by time instead of filling a fixed 16-column grid.
@@ -10,7 +11,7 @@ const rowStyle = { display: 'block', position: 'relative', height: 'var(--rhythm
 const labelRowStyle = { display: 'block', position: 'relative', height: 16, marginLeft: 95, marginRight: 12 } as const
 
 // Where the two rows sit inside the roll, so the connector layer can span the gap between them.
-type Geometry = { left: number; width: number; linksTop: number; linksBottom: number; playedBottom: number }
+type Geometry = { left: number; width: number; rowsTop: number; linksTop: number; linksBottom: number; playedBottom: number }
 
 // One expected start joined to the moment it was played. The *Center values are where
 // the connector meets each block: the middle of its edge, as a percentage of the row.
@@ -43,7 +44,8 @@ function describe({ event, point, offsetMs }: Pair) {
   return { title: `Note ${event.event + 1} · ${timing}`, pitches }
 }
 
-export function RhythmChart({ events, timing }: { events: AlgorithmEvent[]; timing: TimingSummary }) {
+// playback is null when there is no audio to follow; then the chart has no playhead.
+export function RhythmChart({ events, timing, playback = null }: { events: AlgorithmEvent[]; timing: TimingSummary; playback?: Playback | null }) {
   const rollRef = useRef<HTMLDivElement>(null)
   const expectedRef = useRef<HTMLDivElement>(null)
   const playedRef = useRef<HTMLDivElement>(null)
@@ -59,6 +61,7 @@ export function RhythmChart({ events, timing }: { events: AlgorithmEvent[]; timi
     const measure = () => setGeometry({
       left: expected.offsetLeft,
       width: expected.offsetWidth,
+      rowsTop: expected.offsetTop,
       linksTop: expected.offsetTop + expected.offsetHeight,
       linksBottom: played.offsetTop,
       playedBottom: played.offsetTop + played.offsetHeight,
@@ -73,8 +76,9 @@ export function RhythmChart({ events, timing }: { events: AlgorithmEvent[]; timi
     return <p className="chart-note">We couldn't follow the timing of this recording, so there is no rhythm view for it.</p>
   }
 
-  const start = events[0].start_seconds
-  const end = events[events.length - 1].end_seconds
+  // The same time span as the tempo chart and Notes grid, so the playhead lines up across tabs.
+  const range = eventRange(events)
+  const { start, end } = range
   const position = (seconds: number) => ((seconds - start) / (end - start)) * 100
   const width = (seconds: number) => `calc(${(seconds / (end - start)) * 100}% - 2px)`
   const score = timing.rhythmScore === null ? null : Math.round(timing.rhythmScore * 100)
@@ -100,16 +104,37 @@ export function RhythmChart({ events, timing }: { events: AlgorithmEvent[]; timi
     }]
   })
   const pairFor = new Map(pairs.map((pair) => [pair.index, pair]))
-  const activePair = active === null ? undefined : pairFor.get(active)
-  const details = activePair && describe(activePair)
 
-  // Mouse hover previews a pair; a tap or click (for touch screens) selects it.
+  // While the recording plays, the note being heard is highlighted like a hovered one,
+  // unless the player is hovering or has selected a note themselves.
+  const heard = playback?.playing ? currentEventIndex(events, playback.seconds) : null
+  const shown = active ?? (heard !== null && pairFor.has(heard) ? heard : null)
+  const activePair = shown === null ? undefined : pairFor.get(shown)
+  const details = activePair && describe(activePair)
+  const playheadAt = playback ? rangeFraction(range, playback.seconds) : null
+
+  // Mouse hover previews a pair; a tap or click (for touch screens) selects it and
+  // moves the recording to when that note was played.
   const hoverProps = (index: number) => ({
     onPointerEnter: (event: PointerEvent) => { if (event.pointerType === 'mouse') setActive(index) },
     onPointerLeave: (event: PointerEvent) => { if (event.pointerType === 'mouse') setActive((current) => (current === index ? null : current)) },
-    onClick: () => setActive(index),
+    onClick: () => {
+      setActive(index)
+      playback?.onSeek(events[index].start_seconds)
+    },
   })
-  const pairClass = (index: number) => (active === index ? 'is-active' : '')
+  const pairClass = (index: number) => (shown === index ? 'is-active' : '')
+
+  // Clicking empty space in the roll clears the selection and moves the recording to that moment.
+  const seekTo = (event: MouseEvent<HTMLDivElement>) => {
+    // Clicks on a block or connector are handled by hoverProps.
+    if ((event.target as Element).closest('i, line')) return
+    setActive(null)
+    if (!playback || !geometry) return
+    const box = event.currentTarget.getBoundingClientRect()
+    const fraction = (event.clientX - box.left - event.currentTarget.clientLeft - geometry.left) / geometry.width
+    if (fraction >= 0 && fraction <= 1) playback.onSeek(rangeSeconds(range, fraction))
+  }
 
   let tooltipStyle: CSSProperties | undefined
   if (activePair && geometry) {
@@ -128,8 +153,8 @@ export function RhythmChart({ events, timing }: { events: AlgorithmEvent[]; timi
     </div>
     <div
       ref={rollRef}
-      className={`rhythm-roll${active !== null ? ' has-active' : ''}`}
-      onClick={(event) => { if (event.target === event.currentTarget) setActive(null) }}
+      className={`rhythm-roll${shown !== null ? ' has-active' : ''}${playback ? ' seekable' : ''}`}
+      onClick={seekTo}
     >
       <strong>Time → whole recording</strong>
       <b>EXPECTED</b>
@@ -186,6 +211,11 @@ export function RhythmChart({ events, timing }: { events: AlgorithmEvent[]; timi
           ? <span key={point.event} style={{ position: 'absolute', left: `${position(events[i].start_seconds)}%` }}>{point.timing === 'early' ? 'E' : 'L'}</span>
           : null)}
       </div>
+      {playheadAt !== null && geometry && <i
+        className="playhead"
+        style={{ left: geometry.left + playheadAt * geometry.width, top: geometry.rowsTop, height: geometry.playedBottom - geometry.rowsTop }}
+        aria-hidden="true"
+      />}
       {details && tooltipStyle && <div className="rhythm-tooltip" style={tooltipStyle} aria-hidden="true">
         <strong>{details.title}</strong>
         <span>{details.pitches}</span>

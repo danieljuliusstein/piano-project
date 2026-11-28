@@ -14,7 +14,7 @@ const ALLOWED_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a'])
 const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8000'
 const LOCAL_MODEL_BY_SCORE_ID: Record<string, string> = {
   ode_melody: 'ode_to_joy_without_harmony',
-  ode_harmony: 'ode_to_joy_with_harmony',
+  ode_harmony: 'ode_to_joy_full_with_harmony', // the full 8-bar theme, which is what players record
   ode_full_melody: 'ode_to_joy_full_without_harmony',
   ode_full_harmony: 'ode_to_joy_full_with_harmony',
   fur_elise_melody: 'fur_elise_without_harmony',
