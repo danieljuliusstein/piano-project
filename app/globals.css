@@ -2747,3 +2747,59 @@ button:not(:disabled) {
   transform:translate(-50%,-50%);
   pointer-events:none;
 }
+
+/* In-app recorder on the upload screen. */
+.recorder {
+  display:grid;
+  gap:10px;
+  margin-top:16px;
+  padding:16px 18px;
+  border:1px dashed #b5bbc1;
+  border-radius:7px;
+}
+.recorder-controls {
+  display:flex;
+  align-items:center;
+  gap:15px;
+}
+.record-button {
+  display:inline-flex;
+  align-items:center;
+  gap:8px;
+  padding:10px 18px;
+  border:1px solid var(--blue);
+  border-radius:6px;
+  background:var(--blue);
+  color:#fff;
+  cursor:pointer;
+}
+.record-button.recording {
+  background:#c4473a;
+  border-color:#c4473a;
+}
+.record-button:disabled {
+  cursor:not-allowed;
+  opacity:.55;
+}
+.level-meter {
+  height:6px;
+  border-radius:3px;
+  background:#e1e6eb;
+  overflow:hidden;
+}
+.level-meter i {
+  display:block;
+  height:100%;
+  background:var(--blue);
+  transition:width .05s linear;
+}
+.level-meter.clipping i {
+  background:#c4473a;
+}
+.recorder-hint {
+  color:var(--muted);
+}
+.tab:disabled {
+  cursor:not-allowed;
+  opacity:.55;
+}
