@@ -23,7 +23,7 @@ type EvaluatedTake = { result: EvaluationResult; file: File; score: Score }
 export default function Page() {
   const [screen, setScreen] = useState<Screen>('new')
   const [song, setSong] = useState<SongId>('elise')
-  const [backendScores, setBackendScores] = useState(defaultScoreCatalog)
+  const [backendScores, setBackendScores] = useState<Record<SongId, Score> | null>(null)
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const [take, setTake] = useState<EvaluatedTake | null>(null)
   const [evaluationError, setEvaluationError] = useState<string | null>(null)
@@ -31,6 +31,8 @@ export default function Page() {
 
   const songs: Record<SongId, Score> = { ...localScoreCatalog, ...backendScores }
   const selectedSong = Object.hasOwn(songs, song) ? song : 'elise'
+  const progressSongs = backendScores === null ? { ...songs, ...defaultScoreCatalog } : songs
+  const progressSong = Object.hasOwn(progressSongs, song) ? song : selectedSong
 
   useEffect(() => {
     window.scrollTo(0, 0)
@@ -40,20 +42,13 @@ export default function Page() {
     const controller = new AbortController()
     fetch('/api/scores', { cache: 'no-store', signal: controller.signal })
       .then(async (response) => {
-        const payload = await response.json() as { scores?: BackendScore[]; error?: string }
-        if (!response.ok || !Array.isArray(payload.scores)) {
-          throw new Error(payload.error ?? 'Unable to load supported scores.')
+        if (!response.ok) return
+        const payload = await response.json() as { scores?: BackendScore[]; unavailable?: boolean }
+        if (!controller.signal.aborted && !payload.unavailable && Array.isArray(payload.scores)) {
+          setBackendScores(scoreCatalogFromBackend(payload.scores))
         }
-        return scoreCatalogFromBackend(payload.scores)
       })
-      .then((catalog) => {
-        if (Object.keys(catalog).length === 0) return
-        setBackendScores(catalog)
-      })
-      .catch((error: unknown) => {
-        if (error instanceof Error && error.name === 'AbortError') return
-        console.error('Unable to load backend score catalog:', error)
-      })
+      .catch(() => { /* Local scores are available if the optional request fails. */ })
     return () => controller.abort()
   }, [])
 
@@ -139,7 +134,7 @@ export default function Page() {
       )}
       {screen === 'feedback' && take && <FeedbackScreen evaluation={take.result} file={take.file}
         song={take.score} onNew={() => setScreen('new')} />}
-      {screen === 'progress' && <ProgressScreen song={selectedSong} songs={songs} onSongChange={setSong} onBack={() => setScreen('new')} />}
+      {screen === 'progress' && <ProgressScreen song={progressSong} songs={progressSongs} onSongChange={setSong} onBack={() => setScreen('new')} />}
       {screen === 'how' && <HowItWorksScreen onStart={() => setScreen('new')} />}
 
       <footer><span>Saved on this device.</span><span>Your practice, at your pace.</span></footer>
