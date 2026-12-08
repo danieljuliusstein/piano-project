@@ -1,23 +1,19 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { ArrowRight, FileAudio, Play, Upload } from 'lucide-react'
+import { ArrowRight, FileAudio, Mic, Play, Upload } from 'lucide-react'
+import { Recorder } from '@/components/cadence/recorder'
+import type { Score } from '@/lib/score-catalog'
 
-type Song = {
-  title: string
-  artist: string
-  level: string
-  detail: string
-  meter: string
-}
-
-export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, evaluating, error }: { song: Song; file: File | null; onFileChange: (value: File | null) => void; onBack: () => void; onEvaluate: () => void; evaluating: boolean; error: string | null }) {
+export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, evaluating, error }: { song: Score; file: File | null; onFileChange: (value: File | null) => void; onBack: () => void; onEvaluate: () => void; evaluating: boolean; error: string | null }) {
   const [mode, setMode] = useState<'upload' | 'record'>('upload')
   const [playing, setPlaying] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [audioReady, setAudioReady] = useState(false)
   const [audioError, setAudioError] = useState<string | null>(null)
+  // True while the in-app recorder is starting, recording or saving.
+  const [recording, setRecording] = useState(false)
   const audioRef = useRef<HTMLAudioElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -106,8 +102,9 @@ export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, eva
         <span className="outline-tag">{song.detail.split(' · ').slice(0, 2).join(' · ')}</span>
         <hr />
         <dl>
+          <dt>Evaluator</dt><dd>{song.evaluator}</dd>
           <dt>Difficulty</dt><dd>{song.level}</dd>
-          <dt>Reference tempo</dt><dd>{song.detail.split(' · ')[2]}</dd>
+          <dt>Reference tempo</dt><dd>{song.beatSymbol} = {Math.round(song.referenceBpm)}</dd>
           <dt>Time signature</dt><dd>{song.meter}</dd>
         </dl>
         <button className="text-button" onClick={onBack}>Change song</button>
@@ -115,22 +112,32 @@ export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, eva
 
       <section className="file-area">
         <div className="tabs">
-          <button className={`tab ${mode === 'upload' ? 'active' : ''}`} onClick={() => setMode('upload')}><Upload size={17} /> Upload a recording</button>
-          <button className={`tab ${mode === 'record' ? 'active' : ''}`} onClick={() => setMode('record')}><span>♟</span> Record in the app</button>
+          <button className={`tab ${mode === 'upload' ? 'active' : ''}`} onClick={() => setMode('upload')} disabled={recording}><Upload size={17} /> Upload a recording</button>
+          <button className={`tab ${mode === 'record' ? 'active' : ''}`} onClick={() => setMode('record')}><Mic size={17} /> Record in the app</button>
         </div>
 
         <div className="audio-card">
           <div className="file-row">
             <span className="file-icon"><FileAudio /></span>
             <span className="file-name">
-              <strong>{mode === 'record' ? 'New in-app recording' : file?.name ?? 'No recording selected'}</strong>
-              <small>{mode === 'record' ? 'Microphone ready · 00:42 max' : file ? `${(file.size / 1024 / 1024).toFixed(1)} MB · ${file.type || 'audio file'}` : 'Choose an MP3, WAV, or M4A file'}</small>
+              <strong>{file?.name ?? (mode === 'record' ? 'New in-app recording' : 'No recording selected')}</strong>
+              <small>{file ? `${(file.size / 1024 / 1024).toFixed(1)} MB · ${file.type || 'audio file'}` : mode === 'record' ? 'Record yourself playing with your device’s microphone' : 'Choose an MP3, WAV, or M4A file'}</small>
             </span>
-            <span className="complete">{mode === 'record' ? 'Demo ready' : file ? 'Ready' : 'No file'}</span>
-            <button className="icon-button" onClick={() => onFileChange(null)} aria-label="Remove file" disabled={!file}>×</button>
+            <span className="complete">{recording ? 'Recording' : file ? 'Ready' : mode === 'record' ? 'Not recorded' : 'No file'}</span>
+            <button className="icon-button" onClick={() => onFileChange(null)} aria-label="Remove file" disabled={!file || recording}>×</button>
           </div>
 
-          {file && (
+          {mode === 'record' && <Recorder
+            hasRecording={!!file}
+            onRecorded={onFileChange}
+            onRecordingChange={(busy) => {
+              setRecording(busy)
+              // Stop the preview so the microphone doesn't pick it up.
+              if (busy) audioRef.current?.pause()
+            }}
+          />}
+
+          {file && !recording && (
             <div className="audio-preview">
               <div className="audio-controls">
                 <button className="play-button" onClick={togglePlayback} disabled={!!audioError}><Play size={16} /> {playing ? 'Pause' : audioReady ? 'Play recording' : 'Loading recording…'}</button>
@@ -140,12 +147,12 @@ export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, eva
             </div>
           )}
 
-          <div className="upload-picker" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); selectFile(event.dataTransfer.files[0]) }}>
+          {mode === 'upload' && <div className="upload-picker" onDragOver={(event) => event.preventDefault()} onDrop={(event) => { event.preventDefault(); selectFile(event.dataTransfer.files[0]) }}>
             <div><Upload size={20} /><strong>{file ? 'Use a different file' : 'Add your recording'}</strong><small>Choose a file from your device, or drag it here.</small></div>
             <button className="primary" type="button" onClick={() => fileInputRef.current?.click()}>{file ? 'Choose another file' : 'Choose audio file'}</button>
             <input ref={fileInputRef} id="audio-file" type="file" accept=".mp3,.wav,.m4a,audio/*" onChange={(event) => { selectFile(event.target.files?.[0]); event.currentTarget.value = '' }} />
             <span>MP3, WAV, or M4A · Max. 25 MB</span>
-          </div>
+          </div>}
 
           {audioError && <p className="audio-error">{audioError}</p>}
           <audio ref={audioRef} onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)} onCanPlay={() => setAudioReady(true)} onError={() => { setAudioReady(false); setAudioError('This recording could not be decoded by the browser. You can still submit it for evaluation.') }} onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setCurrentTime(0) }} />
@@ -154,7 +161,7 @@ export function UploadScreen({ song, file, onFileChange, onBack, onEvaluate, eva
         {error && <p className="chart-note upload-error">{error}</p>}
         <div className="actions">
           <button className="secondary" onClick={onBack}>Back to songs</button>
-          <button className="primary" onClick={onEvaluate} disabled={evaluating || !file}>{evaluating ? 'Evaluating…' : 'Evaluate performance'} {!evaluating && <ArrowRight size={17} />}</button>
+          <button className="primary" onClick={onEvaluate} disabled={evaluating || recording || !file}>{evaluating ? 'Evaluating…' : 'Evaluate performance'} {!evaluating && <ArrowRight size={17} />}</button>
         </div>
         <p className="fine-print">We’ll compare this recording with the {song.detail.split(' · ').slice(0, 2).join(', ').toLowerCase()} of {song.title}. Analysis usually takes about 30 seconds.</p>
       </section>

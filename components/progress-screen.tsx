@@ -105,7 +105,7 @@ export function ProgressScreen({
 
   const loading = records === null && error === null
   const history = (records ?? [])
-    .filter((record) => record.song === song)
+    .filter((record) => (record.song === 'elise' ? 'fur_elise_harmony' : record.song) === song)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
   const newestFirst = [...history].reverse()
   const latest = history[history.length - 1]

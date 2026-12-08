@@ -10,7 +10,8 @@ import {
 import { analyzeTiming } from '@/lib/timing'
 import { evaluateRecording } from '@/lib/evaluation-client'
 import type { EvaluationResult, SongId } from '@/lib/evaluation-record'
-import { defaultScoreCatalog, localScoreCatalog, scoreCatalogFromBackend, type BackendScore, type Score } from '@/lib/score-catalog'
+import { defaultScoreCatalog, legacyProgressScores, localScoreCatalog, scoreCatalogFromBackend, type BackendScore, type Score } from '@/lib/score-catalog'
+import type { Playback } from '@/lib/playback'
 import { TempoChart } from '@/components/tempo-chart'
 import { RhythmChart } from '@/components/rhythm-chart'
 import { UploadScreen } from '@/components/cadence/upload-screen'
@@ -22,16 +23,17 @@ type EvaluatedTake = { result: EvaluationResult; file: File; score: Score }
 
 export default function Page() {
   const [screen, setScreen] = useState<Screen>('new')
-  const [song, setSong] = useState<SongId>('elise')
+  const [song, setSong] = useState<SongId>('ode_harmony')
   const [backendScores, setBackendScores] = useState<Record<SongId, Score> | null>(null)
+  const [catalogUnavailable, setCatalogUnavailable] = useState(false)
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const [take, setTake] = useState<EvaluatedTake | null>(null)
   const [evaluationError, setEvaluationError] = useState<string | null>(null)
   const [evaluating, setEvaluating] = useState(false)
 
   const songs: Record<SongId, Score> = { ...localScoreCatalog, ...backendScores }
-  const selectedSong = Object.hasOwn(songs, song) ? song : 'elise'
-  const progressSongs = backendScores === null ? { ...songs, ...defaultScoreCatalog } : songs
+  const selectedSong = Object.hasOwn(songs, song) ? song : 'ode_harmony'
+  const progressSongs = { ...(backendScores === null ? defaultScoreCatalog : songs), ...legacyProgressScores }
   const progressSong = Object.hasOwn(progressSongs, song) ? song : selectedSong
 
   useEffect(() => {
@@ -42,13 +44,17 @@ export default function Page() {
     const controller = new AbortController()
     fetch('/api/scores', { cache: 'no-store', signal: controller.signal })
       .then(async (response) => {
-        if (!response.ok) return
         const payload = await response.json() as { scores?: BackendScore[]; unavailable?: boolean }
-        if (!controller.signal.aborted && !payload.unavailable && Array.isArray(payload.scores)) {
+        if (controller.signal.aborted) return
+        if (response.ok && !payload.unavailable && Array.isArray(payload.scores)) {
           setBackendScores(scoreCatalogFromBackend(payload.scores))
+        } else {
+          setCatalogUnavailable(true)
         }
       })
-      .catch(() => { /* Local scores are available if the optional request fails. */ })
+      .catch(() => {
+        if (!controller.signal.aborted) setCatalogUnavailable(true)
+      })
     return () => controller.abort()
   }, [])
 
@@ -91,6 +97,7 @@ export default function Page() {
           <Eyebrow>NEW EVALUATION</Eyebrow>
           <h1>What would you like to play?</h1>
           <p className="lede">Choose a song, then add a recording. We’ll compare your performance with the reference score.</p>
+          {catalogUnavailable && <div className="info-note" role="status"><Info size={19} />Additional scores are unavailable. You can still evaluate the built-in pieces.</div>}
 
           <section className="form-section">
             <h2>1. Choose your song</h2>
@@ -101,7 +108,7 @@ export default function Page() {
                   <span className="song-info"><strong>{score.title}</strong><small>{score.artist}</small></span>
                   <span className="radio">{selectedSong === id && <span />}</span>
                   <span className={`tag ${score.level.toLowerCase() === 'intermediate' ? 'orange' : ''}`}>{score.level}</span>
-                  <small className="song-detail">{score.detail}</small>
+                  <small className="song-detail">{score.detail} · {score.evaluator}</small>
                 </button>
               ))}
             </div>
@@ -161,7 +168,7 @@ const howItWorks = [
   {
     number: '02',
     title: 'Add your take',
-    body: 'Upload an MP3, WAV, or M4A. Cadence aligns it to the score.',
+    body: 'Upload an MP3, WAV, or M4A or record in the app. Cadence aligns your take to the score.',
   },
   {
     number: '03',
@@ -182,7 +189,7 @@ function HowItWorksScreen({ onStart }: { onStart: () => void }) {
       </section>)}
     </div>
     <div className="how-actions">
-      <p>No microphone or setup needed. Start with a recording you already have.</p>
+      <p>Start with a recording you already have or make a new one.</p>
       <button className="primary" onClick={onStart}>Start a new evaluation</button>
     </div>
   </main>
@@ -218,6 +225,18 @@ function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation:
     setCurrentTime(audio.currentTime)
   }, [])
 
+  // Notes already reads the media clock on animation frames for its score cursor.
+  useEffect(() => {
+    if (!playing || tab === 'notes') return
+    let frame = 0
+    const tick = () => {
+      if (audioRef.current) setCurrentTime(audioRef.current.currentTime)
+      frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(frame)
+  }, [playing, tab])
+
   const toggleRecording = async () => {
     const audio = audioRef.current
     if (!audio) return
@@ -231,6 +250,7 @@ function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation:
       audio.pause()
     }
   }
+  const playback: Playback | null = canSeekRecording ? { seconds: currentTime, playing, onSeek: seekRecording } : null
   const tabs = [['accuracy', 'Accuracy'], ['tempo', 'Tempo'], ['rhythm', 'Rhythm'], ['notes', 'Notes']] as const
   return <main className={tab === 'notes' ? 'page-content feedback-page feedback-page--notes' : 'page-content feedback-page'}>
     <div className="feedback-heading">
@@ -256,8 +276,8 @@ function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation:
         <div className="segmented">{tabs.map(([id, label]) => <button key={id} className={tab === id ? 'selected' : ''} onClick={() => setTab(id)}>{label}</button>)}</div>
       </div>
       <div className="feedback-view">
-        {tab === 'tempo' && <TempoChart timing={timing} events={result.events} targetBpm={result.reference_bpm} song={song} />}
-        {tab === 'rhythm' && <RhythmChart events={result.events} timing={timing} />}
+        {tab === 'tempo' && <TempoChart timing={timing} events={result.events} targetBpm={result.reference_bpm} song={song} playback={playback} />}
+        {tab === 'rhythm' && <RhythmChart events={result.events} timing={timing} playback={playback} />}
         {tab === 'accuracy' && <AccuracySummary pitch={result.pitch} />}
         {tab === 'notes' && <NotesView score={result.score} audioRef={audioRef} hasRecording
           playing={playing} timingAnchors={result.timingAnchors} noteResults={result.noteResults}
@@ -270,12 +290,11 @@ function FeedbackScreen({ evaluation: result, file, song, onNew }: { evaluation:
         <div>
           <button className="play-button" onClick={toggleRecording}>{playing ? 'Ⅱ  Pause recording' : '▷  Play recording'}</button>
           <span className="time">{formatAudioTime(currentTime)}</span>
-          {tab === 'notes' ? <input type="range" className="audio-seek feedback-seek" min={0}
+          <input type="range" className="audio-seek feedback-seek" min={0}
             max={Number.isFinite(duration) ? duration : 0} step="any" disabled={!canSeekRecording}
             value={Number.isFinite(duration) ? Math.min(currentTime, duration) : 0}
             aria-label="Seek through recording" aria-valuetext={formatAudioTime(currentTime)}
             onChange={(event) => seekRecording(Number(event.currentTarget.value))} />
-            : <div className="player-line"><i style={{ width: duration ? `${(currentTime / duration) * 100}%` : '0%' }} /></div>}
           <span className="time">{formatAudioTime(duration)}</span>
         </div>
         <audio ref={audioRef} onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)} onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={(event) => {

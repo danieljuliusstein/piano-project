@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { analyzeTiming, type AlgorithmEvent } from '@/lib/timing'
-import type { EvaluationRecord, EvaluationResult, PitchSummary } from '@/lib/evaluation-record'
+import type { EvaluationRecord, PitchSummary } from '@/lib/evaluation-record'
 import { saveEvaluation } from '@/lib/evaluation-store'
 import type { ScoreFeedback } from '@/lib/score'
 import { localScoreModels } from '@/lib/score-catalog'
@@ -14,50 +14,55 @@ const execFileAsync = promisify(execFile)
 const MAX_FILE_SIZE = 25 * 1024 * 1024
 const ALLOWED_EXTENSIONS = new Set(['.mp3', '.wav', '.m4a'])
 const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8000'
+const legacyScoreIds = new Map(Object.entries(localScoreModels).map(([scoreId, model]) => [model, scoreId]))
 
-type BackendResult = Partial<ScoreFeedback> & {
-  schema_version: string
-  algorithm_version: string
-  evaluation_id: string
-  source: string
-  score_id: string
+type AnalyzerEvent = Pick<AlgorithmEvent, 'event' | 'start_beat' | 'beats' | 'status' | 'expected' | 'observed'> & {
+  start_seconds: number | null
+  end_seconds: number | null
+  margin_db?: number | null
+  confidence?: number
+}
+
+type AnalyzerResult = Partial<ScoreFeedback> & {
+  schema_version?: string
+  algorithm_version?: string
+  evaluation_id?: string
+  source?: string
+  model?: string
+  score_id?: string
   reference_bpm: number
   audio?: {
     duration_seconds?: number
   }
   pitch: PitchSummary
-  events: Array<{
-    event: number
-    note_id?: string
-    hand?: string
-    bar?: number
-    start_beat: number
-    beats: number
-    status: 'ok' | 'wrong' | 'missing'
-    flags?: string[]
-    expected: number[]
-    observed: number[]
-    start_seconds: number | null
-    end_seconds: number | null
-    confidence?: number
-  }>
+  events: AnalyzerEvent[]
 }
 
 type BackendResponse = {
   status?: string
-  result?: BackendResult
+  result?: AnalyzerResult
   error?: {
     message?: string
   }
+}
+
+function resolvePython() {
+  if (process.env.PYTHON_PATH) return process.env.PYTHON_PATH
+  const localEnvironment = [
+    path.join(process.cwd(), '.venv', 'Scripts', 'python.exe'),
+    path.join(process.cwd(), '.venv', 'bin', 'python'),
+  ]
+  return localEnvironment.find((candidate) => existsSync(candidate))
+    ?? (process.platform === 'win32' ? 'python' : 'python3')
 }
 
 function backendUrl() {
   return (process.env.PIANO_EVAL_API_URL ?? DEFAULT_BACKEND_URL).replace(/\/+$/, '')
 }
 
-function normalizeEvents(result: BackendResult): AlgorithmEvent[] {
-  const secondsPerBeat = 60 / result.reference_bpm
-  return result.events.map((event) => {
+function normalizeEvents(events: AnalyzerEvent[], referenceBpm: number): AlgorithmEvent[] {
+  const secondsPerBeat = 60 / referenceBpm
+  return events.map((event) => {
     const fallbackStart = event.start_beat * secondsPerBeat
     const fallbackEnd = fallbackStart + event.beats * secondsPerBeat
     return {
@@ -69,7 +74,7 @@ function normalizeEvents(result: BackendResult): AlgorithmEvent[] {
       observed: event.observed,
       start_seconds: event.start_seconds ?? fallbackStart,
       end_seconds: event.end_seconds ?? fallbackEnd,
-      margin_db: event.confidence ?? null,
+      margin_db: event.margin_db ?? event.confidence ?? null,
     }
   })
 }
@@ -80,72 +85,16 @@ function resolveScoreId(form: FormData) {
 
   const model = form.get('model')
   if (typeof model !== 'string' || model.length === 0) return null
-  const localEntry = Object.entries(localScoreModels).find(([, value]) => value === model)
-  return localEntry?.[0] ?? model
-}
-
-async function evaluateLocally(file: File, model: string, extension: string): Promise<EvaluationResult> {
-  const temporaryPath = path.join(os.tmpdir(), `piano-review-${randomUUID()}${extension}`)
-  try {
-    await fs.writeFile(temporaryPath, Buffer.from(await file.arrayBuffer()))
-    const localEnvironment = [
-      path.join(process.cwd(), '.venv', 'bin', 'python'),
-      path.join(process.cwd(), '.venv', 'Scripts', 'python.exe'),
-    ]
-    const python = process.env.PYTHON_PATH ?? localEnvironment.find((candidate) => existsSync(candidate)) ?? 'python3'
-    const cwd = path.join(process.cwd(), 'python')
-    const { stdout } = await execFileAsync(
-      python,
-      [path.join(cwd, 'analyze_recording.py'), '--audio', temporaryPath, '--model', model],
-      { cwd, maxBuffer: 4 * 1024 * 1024 },
-    )
-    return { ...JSON.parse(stdout.trim()) as EvaluationResult, source: file.name }
-  } finally {
-    await fs.unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code !== 'ENOENT') console.error('Unable to remove temporary audio file:', error)
-    })
-  }
-}
-
-async function saveResult(result: EvaluationResult, song: string, duration?: number) {
-  const { pitch, events, score, noteResults, timingAnchors, timingMisaligned } = result
-  const timing = analyzeTiming(events)
-  const rhythmAccuracy = timing.rhythmScore === null ? null : Math.round(timing.rhythmScore * 100)
-  const record: EvaluationRecord = {
-    id: result.evaluation_id || randomUUID(),
-    createdAt: new Date().toISOString(),
-    song,
-    fileName: result.source,
-    model: result.model,
-    referenceBpm: Math.round(result.reference_bpm),
-    durationSeconds: duration ?? events.at(-1)?.end_seconds ?? null,
-    noteAccuracy: pitch.score,
-    rhythmAccuracy,
-    averageBpm: timing.averageBpm === null ? null : Math.round(timing.averageBpm),
-    overallAccuracy: timing.rhythmScore === null
-      ? pitch.score
-      : Math.round((pitch.score + timing.rhythmScore * 100) / 2),
-    pitch,
-    events,
-    score,
-    noteResults,
-    timingAnchors,
-    timingMisaligned,
-  }
-
-  try {
-    await saveEvaluation(record)
-  } catch (error) {
-    console.error('Unable to save evaluation:', error)
-  }
-
-  return Response.json({ ...result, savedAt: record.createdAt })
+  return legacyScoreIds.get(model) ?? model
 }
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: Request) {
+  let temporaryPath: string | undefined
+  let activeAnalyzer: 'local Python analyzer' | 'FastAPI service' = 'FastAPI service'
+
   try {
     const form = await request.formData()
     const file = form.get('file')
@@ -163,58 +112,110 @@ export async function POST(request: Request) {
       return Response.json({ error: 'Audio files must be between 1 byte and 25 MB.' }, { status: 413 })
     }
 
-    if (Object.hasOwn(localScoreModels, scoreId)) {
-      try {
-        const result = await evaluateLocally(file, localScoreModels[scoreId as keyof typeof localScoreModels], extension)
-        return await saveResult(result, scoreId)
-      } catch (error) {
-        console.error('Local audio evaluation failed:', error)
-        return Response.json({ error: 'Evaluation failed. Make sure the Python analyzer is installed and the audio is a supported file.' }, { status: 500 })
+    let result: AnalyzerResult
+    const localModel = Object.hasOwn(localScoreModels, scoreId) ? localScoreModels[scoreId] : undefined
+    if (localModel) {
+      activeAnalyzer = 'local Python analyzer'
+      temporaryPath = path.join(os.tmpdir(), `piano-review-${randomUUID()}${extension}`)
+      await fs.writeFile(temporaryPath, Buffer.from(await file.arrayBuffer()))
+
+      const script = path.join(process.cwd(), 'python', 'analyze_recording.py')
+      const { stdout } = await execFileAsync(
+        resolvePython(),
+        [script, '--audio', temporaryPath, '--model', localModel],
+        {
+          cwd: path.join(process.cwd(), 'python'),
+          maxBuffer: 8 * 1024 * 1024,
+          timeout: 120_000,
+        },
+      )
+      result = JSON.parse(stdout.trim()) as AnalyzerResult
+    } else {
+      const upload = new FormData()
+      upload.append('file', file, file.name)
+      upload.append('score_id', scoreId)
+
+      const headers: HeadersInit = {}
+      if (process.env.PIANO_EVAL_API_TOKEN) {
+        headers.Authorization = `Bearer ${process.env.PIANO_EVAL_API_TOKEN}`
       }
+
+      const response = await fetch(`${backendUrl()}/v1/evaluations`, {
+        method: 'POST',
+        headers,
+        body: upload,
+        cache: 'no-store',
+      })
+      const payload = await response.json() as BackendResponse
+
+      if (!response.ok || !payload.result) {
+        const message = payload.error?.message ?? `Evaluation service returned HTTP ${response.status}.`
+        return Response.json({ error: message }, { status: response.status >= 400 ? response.status : 502 })
+      }
+      result = payload.result
     }
 
-    const upload = new FormData()
-    upload.append('file', file, file.name)
-    upload.append('score_id', scoreId)
-
-    const headers: HeadersInit = {}
-    if (process.env.PIANO_EVAL_API_TOKEN) {
-      headers.Authorization = `Bearer ${process.env.PIANO_EVAL_API_TOKEN}`
+    const events = normalizeEvents(result.events, result.reference_bpm)
+    const { score, noteResults, timingAnchors, timingMisaligned } = result
+    const scoreFeedback = { score, noteResults, timingAnchors, timingMisaligned }
+    const timing = analyzeTiming(events)
+    const referenceBpm = Math.round(result.reference_bpm)
+    const modelName = result.model ?? result.score_id ?? scoreId
+    const record: EvaluationRecord = {
+      id: result.evaluation_id || randomUUID(),
+      createdAt: new Date().toISOString(),
+      song: scoreId,
+      fileName: file.name,
+      model: modelName,
+      referenceBpm,
+      durationSeconds: result.audio?.duration_seconds
+        ?? events.at(-1)?.end_seconds
+        ?? null,
+      noteAccuracy: result.pitch.score,
+      rhythmAccuracy: timing.rhythmScore === null ? null : Math.round(timing.rhythmScore * 100),
+      averageBpm: timing.averageBpm === null ? null : Math.round(timing.averageBpm),
+      overallAccuracy: timing.rhythmScore === null
+        ? result.pitch.score
+        : Math.round((result.pitch.score + timing.rhythmScore * 100) / 2),
+      pitch: result.pitch,
+      events,
+      ...scoreFeedback,
     }
 
-    const response = await fetch(`${backendUrl()}/v1/evaluations`, {
-      method: 'POST',
-      headers,
-      body: upload,
-      cache: 'no-store',
-    })
-    const payload = await response.json() as BackendResponse
-
-    if (!response.ok || !payload.result) {
-      const message = payload.error?.message ?? `Evaluation service returned HTTP ${response.status}.`
-      return Response.json({ error: message }, { status: response.status >= 400 ? response.status : 502 })
+    try {
+      await saveEvaluation(record)
+    } catch (saveError) {
+      console.error('Unable to save evaluation:', saveError)
     }
 
-    const result = payload.result
-    return await saveResult({
+    return Response.json({
       source: file.name,
-      model: result.score_id,
+      model: modelName,
+      score_id: scoreId,
       reference_bpm: result.reference_bpm,
       pitch: result.pitch,
-      events: normalizeEvents(result),
+      events,
+      savedAt: record.createdAt,
       evaluation_id: result.evaluation_id,
       algorithm_version: result.algorithm_version,
-      score: result.score,
-      noteResults: result.noteResults,
-      timingAnchors: result.timingAnchors,
-      timingMisaligned: result.timingMisaligned,
-    }, result.score_id, result.audio?.duration_seconds)
+      ...scoreFeedback,
+    })
   } catch (error) {
     const details = error instanceof Error ? error.message : 'Unknown evaluation service error'
-    console.error('Audio evaluation request failed:', details)
+    console.error(`Audio evaluation failed with ${activeAnalyzer}:`, details)
     return Response.json(
-      { error: 'Unable to reach the piano evaluation service.' },
-      { status: 502 },
+      {
+        error: activeAnalyzer === 'local Python analyzer'
+          ? 'Local evaluation failed. Install the Python requirements and make sure the local analyzer can run.'
+          : 'Unable to reach the piano evaluation service.',
+      },
+      { status: activeAnalyzer === 'local Python analyzer' ? 500 : 502 },
     )
+  } finally {
+    if (temporaryPath) {
+      await fs.unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') console.error('Unable to remove temporary audio file:', error)
+      })
+    }
   }
 }

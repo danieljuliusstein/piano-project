@@ -20,34 +20,19 @@ export type Score = {
   beatSymbol: string
   beatsPerBar: number
   pickupBeats: number
+  referenceBpm: number
+  evaluator: 'Local Python' | 'FastAPI'
 }
 
-export const localScoreModels = {
+export const localScoreModels: Record<string, string> = {
   elise: 'fur_elise_with_harmony',
   joy: 'ode_to_joy_with_harmony',
-} as const
-
-export const localScoreCatalog: Record<keyof typeof localScoreModels, Score> = {
-  elise: {
-    title: 'Für Elise',
-    artist: 'Ludwig van Beethoven',
-    level: 'Intermediate',
-    detail: 'Opening section',
-    meter: '3/8',
-    beatSymbol: '♩',
-    beatsPerBar: 1.5,
-    pickupBeats: 1,
-  },
-  joy: {
-    title: 'Ode to Joy',
-    artist: 'Ludwig van Beethoven',
-    level: 'Beginner',
-    detail: 'Main theme · Score playback',
-    meter: '4/4',
-    beatSymbol: '♩',
-    beatsPerBar: 4,
-    pickupBeats: 0,
-  },
+  ode_melody: 'ode_to_joy_without_harmony',
+  ode_harmony: 'ode_to_joy_full_with_harmony',
+  ode_full_melody: 'ode_to_joy_full_without_harmony',
+  ode_full_harmony: 'ode_to_joy_full_with_harmony',
+  fur_elise_melody: 'fur_elise_without_harmony',
+  fur_elise_harmony: 'fur_elise_with_harmony',
 }
 
 function beatsPerBar(timeSignature: string) {
@@ -70,6 +55,8 @@ export function scoreFromBackend(score: BackendScore): Score {
     beatSymbol: beat,
     beatsPerBar: beatsPerBar(score.time_signature),
     pickupBeats: 0,
+    referenceBpm: score.reference_bpm,
+    evaluator: 'FastAPI',
   }
 }
 
@@ -81,31 +68,39 @@ export function scoreCatalogFromBackend(scores: BackendScore[]) {
   ) as Record<string, Score>
 }
 
-export const defaultScoreCatalog: Record<string, Score> = {
-  ode_melody: scoreFromBackend({
-    score_id: 'ode_melody',
-    version: '1.0',
-    title: 'Ode to Joy (Melody)',
-    composer: 'Ludwig van Beethoven',
-    section: 'Main Theme — bars 1–4',
-    reference_bpm: 120,
-    time_signature: '4/4',
-    difficulty: 'beginner',
-    supported_hands: ['rh'],
-    active: true,
-  }),
-  ode_harmony: scoreFromBackend({
-    score_id: 'ode_harmony',
-    version: '1.0',
-    title: 'Ode to Joy (Two Hands)',
-    composer: 'Ludwig van Beethoven',
-    section: 'Main Theme — bars 1–4',
-    reference_bpm: 120,
-    time_signature: '4/4',
-    difficulty: 'beginner',
-    supported_hands: ['both'],
-    active: true,
-  }),
+export const localScoreCatalog: Record<string, Score> = {
+  ode_harmony: {
+    title: 'Ode to Joy',
+    artist: 'Ludwig van Beethoven',
+    level: 'Beginner',
+    detail: 'Full theme · Both hands',
+    meter: '4/4',
+    beatSymbol: '♩',
+    beatsPerBar: 4,
+    pickupBeats: 0,
+    referenceBpm: 60 / 0.44,
+    evaluator: 'Local Python',
+  },
+  fur_elise_harmony: {
+    title: 'Für Elise',
+    artist: 'Ludwig van Beethoven',
+    level: 'Intermediate',
+    detail: 'Opening section · Both hands',
+    meter: '3/8',
+    beatSymbol: '♩',
+    beatsPerBar: 1.5,
+    pickupBeats: 1,
+    referenceBpm: 60 / 0.44,
+    evaluator: 'Local Python',
+  },
+}
+
+export const legacyProgressScores: Record<string, Score> = {
+  joy: { ...localScoreCatalog.ode_harmony, title: 'Ode to Joy (Opening)', detail: 'Opening four bars · Both hands' },
+  ode_melody: { ...localScoreCatalog.ode_harmony, title: 'Ode to Joy (Melody)', detail: 'Opening four bars · Right hand' },
+}
+
+const defaultFastApiScoreCatalog: Record<string, Score> = {
   c_major_rh: scoreFromBackend({
     score_id: 'c_major_rh',
     version: '1.0',
@@ -178,4 +173,9 @@ export const defaultScoreCatalog: Record<string, Score> = {
     supported_hands: ['both'],
     active: true,
   }),
+}
+
+export const defaultScoreCatalog: Record<string, Score> = {
+  ...localScoreCatalog,
+  ...defaultFastApiScoreCatalog,
 }
